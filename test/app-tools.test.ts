@@ -311,11 +311,13 @@ describe("query_ledger 过滤限量 + 人话回执（2026-09-29）", () => {
 });
 
 describe("defaultAssistantPrompt", () => {
-  it("写账纪律与工具名齐全，零预设分类；日期/钟面不在 system（2026-10-14 起走回合上下文注入）", () => {
+  it("写账纪律齐全且零工具名（2026-11-18 守则去工具名），零预设分类；日期/钟面不在 system（2026-10-14 起走回合上下文注入）", () => {
     const prompt = defaultAssistantPrompt();
-    expect(prompt).toContain("record_flow");
-    expect(prompt).toContain("query_ledger");
-    expect(prompt).toContain("timesPerPeriod"); // 习惯化新口径（2026-09-30）：教学必须教配额
+    expect(prompt).toContain("顺手记一笔");
+    expect(prompt).toContain("每周期几次"); // 习惯化新口径（2026-09-30）：教学必须教配额
+    expect(prompt).not.toContain("record_flow"); // 守则零工具名：用法归工具 description
+    expect(prompt).not.toContain("query_ledger");
+    expect(prompt).not.toContain("timesPerPeriod");
     expect(prompt).not.toContain("2026-09-03"); // 钟面迁出 system
     expect(prompt).not.toContain("用户当地时间");
     expect(prompt).not.toContain("健身"); // 不举例任何默认分类

@@ -51,7 +51,7 @@ export interface CompactDeps {
 }
 
 export interface CompactOptions {
-  /** 溢出路径传 0（保留尾部归零，设计 §5.2）；默认 retainRatio × contextWindow */
+  /** 溢出路径传 0（预算归零：只保留最后一个 turn 分段，设计 §5.2）；默认 retainRatio × contextWindow */
   retainTokens?: number;
   /** 绕过阈值（溢出强制触发 / 手动压缩） */
   force?: boolean;
@@ -67,22 +67,16 @@ function summaryCheckpoint(summary: string): UserMessage {
   return { role: "user", content: [{ type: "text", text: summary }] };
 }
 
-/** 区间尾部是否会切开 assistant(tool_call)↔tool_result 配对 */
-function splitsPair(surface: SurfaceItem[], end: number): boolean {
-  const callIds = new Set<string>();
-  for (let i = 0; i <= end; i++) {
-    const message = surface[i]!.message;
-    if (message.role === "assistant") {
-      for (const block of message.content) {
-        if (block.type === "tool_call") callIds.add(block.id);
-      }
-    }
+/** 表面按轮分段（2026-11-18 轮次保留）：每个 turn/start 之后的第一条消息开启新段。
+ *  返回各段起始下标（升序、不含首段 0）；早于首个 turn/start 的消息（如崩溃残留的孤儿事件）并入首段。 */
+function turnSegmentStarts(surface: SurfaceItem[], turnStarts: number[]): number[] {
+  const bounds: number[] = [];
+  let cursor = 0;
+  for (const start of turnStarts) {
+    while (cursor < surface.length && surface[cursor]!.seq < start) cursor += 1;
+    if (cursor > 0 && cursor < surface.length && bounds[bounds.length - 1] !== cursor) bounds.push(cursor);
   }
-  for (let i = end + 1; i < surface.length; i++) {
-    const message = surface[i]!.message;
-    if (message.role === "tool_result" && callIds.has(message.callId)) return true;
-  }
-  return false;
+  return bounds;
 }
 
 interface ShadowInterval {
@@ -91,20 +85,28 @@ interface ShadowInterval {
   items: SurfaceItem[];
 }
 
-/** 从头部选可压缩区间：遮蔽后尾部至少保留 retainTokens；边界回退至不切开配对 */
-export function selectShadowInterval(surface: SurfaceItem[], retainTokens: number): ShadowInterval | null {
+/** 从头部选可压缩区间（按完整轮次保留，2026-11-18）：保留区从最后一段起按整轮累加，
+ *  装不下即停、至少保留最后一段（retain=0 的溢出路径自然只剩当前段）；轮内配对天然完整，
+ *  不再做配对回退。turnStarts = 各 turn/start 事件的 seq（升序）。 */
+export function selectShadowInterval(surface: SurfaceItem[], turnStarts: number[], retainTokens: number): ShadowInterval | null {
   if (surface.length < 2) return null;
-  let end = surface.length - 1;
+  const bounds = turnSegmentStarts(surface, turnStarts);
+  const lastStart = bounds.length > 0 ? bounds[bounds.length - 1]! : 0;
+  let start = lastStart;
   let kept = 0;
-  while (end >= 0 && kept < retainTokens) {
-    kept += heuristicMessageTokens(surface[end]!.message);
-    end -= 1;
+  for (let i = start; i < surface.length; i++) kept += heuristicMessageTokens(surface[i]!.message);
+  let index = bounds.length - 1;
+  while (index > 0) {
+    const segmentStart = bounds[index - 1]!;
+    let segmentTokens = 0;
+    for (let i = segmentStart; i < start; i++) segmentTokens += heuristicMessageTokens(surface[i]!.message);
+    if (kept + segmentTokens > retainTokens) break;
+    kept += segmentTokens;
+    start = segmentStart;
+    index -= 1;
   }
-  if (end < 0) return null; // 保留尾部吃掉全部历史：无可压区间
-  end = Math.min(end, surface.length - 2); // 至少保留 1 条（retain=0 的溢出路径）
-  while (end >= 0 && splitsPair(surface, end)) end -= 1; // 边界回退
-  if (end < 0) return null;
-  return { startSeq: surface[0]!.seq, endSeq: surface[end]!.seq, items: surface.slice(0, end + 1) };
+  if (start === 0) return null; // 整面无轮切点（单段）：无可压区间
+  return { startSeq: surface[0]!.seq, endSeq: surface[start - 1]!.seq, items: surface.slice(0, start) };
 }
 
 async function requestSummary(deps: CompactDeps, intervalMessages: Message[]): Promise<string> {
@@ -147,7 +149,8 @@ export async function compactConversation(deps: CompactDeps, options: CompactOpt
 
   const retainTokens =
     options.retainTokens ?? Math.round(deps.config.retainRatio * deps.config.contextWindow);
-  const interval = selectShadowInterval(surface, retainTokens);
+  const turnStarts = events.filter((event) => event.type === "turn/start").map((event) => event.seq);
+  const interval = selectShadowInterval(surface, turnStarts, retainTokens);
   if (!interval) {
     throw new Error("compaction: nothing compressible (surface too small or retention consumes all)");
   }

@@ -1,6 +1,6 @@
 // 会话池：一个会话 = 一个 Agent 实例（ADR 0008 领域表）。
 // conversations 表记 title + 当前伙伴 agentId + 切换史；conversation_events 表存九事件；
-// systemPrompt 每步同步重读（人设/记忆/技能目录改动下一步生效，D4.2/4.1）；
+// systemPrompt 每步同步重读（人设热编辑下一步生效）；技能目录/钟面/记忆召回每回合现读，随回合上下文注入（turnContextFor）；
 // 能力绑定（工具开关 + 技能 + MCP）在装配时生效；save_preference 恒可用（记忆全局唯一，D5）。
 
 import type { Agent, ContentBlock, LlmAdapter, Message, PlatformEnv, SessionEvent, SessionLog, ToolDefinition, UserMessage } from "../harness/index";
@@ -740,15 +740,19 @@ export class ConversationStore {
     }
   }
 
-  /** 回合上下文（2026-10-14 前缀缓存稳定化）：钟面 + 模型身份行 + 记忆召回块（query = 本回合触发消息文本，向量命中可选） */
-  private turnContextFor(uid: string, query: string, vectorHits?: MemoryVectorHit[], modelLine?: string): string {
+  /** 回合上下文（2026-10-14 前缀缓存稳定化；2026-11-18 技能目录入此块）：钟面 + 模型身份行 + 技能目录 + 记忆召回块
+   *  （query = 本回合触发消息文本，向量命中可选）。目录随安装/绑定变化，与钟面同属易变内容；
+   *  注入块本就每回合重建，目录挤入零缓存代价——system 由此保持发版级稳定。 */
+  private turnContextFor(uid: string, cid: string, query: string, vectorHits?: MemoryVectorHit[], modelLine?: string): string {
     const tz = this.deps.tzOffsetMinutes?.(uid) ?? -new Date().getTimezoneOffset();
+    const binding = this.syncCurrentAgent(uid, this.dbMetaSync(uid, cid)).binding;
+    const catalog = skillCatalogPrompt(this.syncBoundSkills(uid, binding));
     const memoryBlock = (this.deps.memory as unknown as { recallBlockSync(uid: string, query?: string, vectorHits?: MemoryVectorHit[]): string }).recallBlockSync(
       uid,
       query,
       vectorHits,
     );
-    return [dateLine(this.deps.now(), tz), modelLine ?? "", memoryBlock].filter((part) => part !== "").join("\n\n");
+    return [dateLine(this.deps.now(), tz), modelLine ?? "", catalog, memoryBlock].filter((part) => part !== "").join("\n\n");
   }
 
   /** 模型身份行（2026-10-19 模型身份可见性）：AI 被问「你是什么模型」时据此如实回答；未配置返回空串（注入省略） */
@@ -757,20 +761,18 @@ export class ConversationStore {
     return config.platform ? `当前底座：${config.platform} · ${config.model}` : `当前底座：${config.model}`;
   }
 
-  /** 任务触发回合的上下文（main.ts taskRunner 直投 followup 时携带）：钟面 + 模型身份行 + 记忆召回（query = 触发消息文本） */
+  /** 任务触发回合的上下文（main.ts taskRunner 直投 followup 时携带）：与 send 同口径（钟面 + 模型身份行 + 技能目录 + 记忆召回，query = 触发消息文本） */
   async taskFeedContext(uid: string, cid: string, query: string): Promise<string> {
     const config = await this.deps.modelConfigFor(uid, this.effectiveProviderId(uid, this.dbMetaSync(uid, cid)));
-    return this.turnContextFor(uid, query, undefined, this.modelIdentityLine(config));
+    return this.turnContextFor(uid, cid, query, undefined, this.modelIdentityLine(config));
   }
 
-  /** 守则段注入域集合 = 装配期快照（与 tools 面同源）；人设/目录仍每步重读（热更） */
+  /** 守则段注入域集合 = 装配期快照（与 tools 面同源）；人设仍每步重读（热更） */
   private composePromptWithMeta(uid: string, cid: string, meta: ConversationMeta, presentDomains: ReadonlySet<string>): string {
     const current = this.syncCurrentAgent(uid, meta);
-    const catalog = skillCatalogPrompt(this.syncBoundSkills(uid, current.binding));
     return composeAssistantPrompt({
       persona: current.persona,
       ...(current.identity ? { identity: { name: current.name, description: current.identity.description, language: current.identity.language } } : {}),
-      ...(catalog !== "" ? { skillCatalog: catalog } : {}),
       taskFeed: cid.startsWith(TASK_FEED_CID_PREFIX),
       presentDomains,
     });
@@ -780,7 +782,7 @@ export class ConversationStore {
    * 发送一条用户消息（文本 + 附件块）：附件里的图片要求当前有效模型是多模态，否则就地拒绝（不消耗回合）。
    * 归属校验（2026-09-27 越权补齐）：会话不属于该用户时按不存在拒绝，一个字节都不写。
    * 向量预查（2026-09-18）：语义命中在回合开始前算好，随回合上下文注入（query = 本回合用户消息）；
-   * 回合上下文（2026-10-14 前缀缓存稳定化）= 钟面 + 记忆召回，随 user/message 事件落日志、只对本回合 wire 生效。
+   * 回合上下文（2026-10-14 前缀缓存稳定化）= 钟面 + 模型身份行 + 技能目录 + 记忆召回，随 user/message 事件落日志、只对本回合 wire 生效。
    */
   async send(
     uid: string,
@@ -808,7 +810,7 @@ export class ConversationStore {
       this.deps.memoryVector && query.trim() !== ""
         ? await this.deps.memoryVector.recallHits(uid, query, { scope: "situational" })
         : null;
-    agent.followup(content, this.mergeTurnContext(uid, cid, text, this.turnContextFor(uid, query, hits ?? undefined, this.modelIdentityLine(config))));
+    agent.followup(content, this.mergeTurnContext(uid, cid, text, this.turnContextFor(uid, cid, query, hits ?? undefined, this.modelIdentityLine(config))));
     // 记忆提取去抖登记（立即发、90s 后才跑——给回合收尾留时间；未落盘的消息由水位线 diff 下轮兜底）
     this.deps.onTurnDone?.(uid);
   }

@@ -194,7 +194,7 @@ export class SkillStore {
   }
 }
 
-/** 目录层文本（常驻 system prompt）：只含触发信息，不含正文 */
+/** 目录层文本（回合上下文注入块）：只含触发信息，不含正文 */
 export function skillCatalogPrompt(skills: SkillMeta[]): string {
   if (skills.length === 0) return "";
   const lines = skills.map(

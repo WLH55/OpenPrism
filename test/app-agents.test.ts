@@ -18,7 +18,8 @@ describe("composeAssistantPrompt", () => {
       persona: "# 学姐\n温柔毒舌，盯你作息。",
     });
     expect(withPersona).toContain("温柔毒舌");
-    expect(withPersona).toContain("record_flow");
+    expect(withPersona).toContain("顺手记一笔"); // 记账纪律在守则（零工具名，2026-11-18）
+    expect(withPersona).not.toContain("record_flow");
     expect(withPersona).not.toContain("2026-09-03"); // 钟面不在 system（回合上下文注入）
     expect(withPersona).not.toContain("<user_memory>"); // 记忆不在 system（回合上下文注入）
     const fallback = composeAssistantPrompt({});
@@ -30,10 +31,11 @@ describe("composeAssistantPrompt", () => {
     expect(dateLine(NOW(), 480)).toBe("今天是 2026-09-03 周四，用户当地时间 20:00。");
   });
 
-  it("save_preference 纪律随偏好工具出现（显式偏好才记）", () => {
+  it("记忆段守则进 system（显式偏好才记；零工具名——用法归工具 description）", () => {
     const prompt = composeAssistantPrompt({});
-    expect(prompt).toContain("save_preference");
+    expect(prompt).toContain("记进长期记忆");
     expect(prompt).toContain("不要猜");
+    expect(prompt).not.toContain("save_preference");
   });
 
   it("提醒会话：taskFeed 时附加自动触发规则，普通会话不带", () => {

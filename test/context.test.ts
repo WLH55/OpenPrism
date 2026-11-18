@@ -1,4 +1,4 @@
-// H5·context 层：启发式计量、压缩区间选择（配对边界回退）、两阶段压缩事务、
+// H5·context 层：启发式计量、压缩区间选择（按完整轮次保留，2026-11-18）、两阶段压缩事务、
 // shrink 校验、稳定性检查、压力触发（含失败仅告警）、溢出路由与替换代数闸门。
 
 import { describe, expect, it } from "vitest";
@@ -49,8 +49,10 @@ function depsOf(log: InMemorySessionLog, script: MockScriptStep[], contextWindow
 }
 
 async function seedConversation(log: InMemorySessionLog): Promise<void> {
+  await log.append({ type: "turn/start", turn: 1 });
   await log.append({ type: "user/message", channel: "followup", message: user("第一个问题") });
   await log.append({ type: "assistant/message", message: { role: "assistant", content: [{ type: "text", text: "第一个回答" }] } });
+  await log.append({ type: "turn/start", turn: 2 });
   await log.append({ type: "user/message", channel: "followup", message: user("第二个问题") });
 }
 
@@ -73,42 +75,44 @@ describe("启发式计量", () => {
   });
 });
 
-describe("selectShadowInterval", () => {
-  it("从头部选区间，遮蔽后尾部至少保留 retainTokens", () => {
-    const surface: SurfaceItem[] = [
-      { seq: 0, message: user("a") },
-      { seq: 1, message: user("b") },
-      { seq: 2, message: user("c") },
-    ];
-    const interval = selectShadowInterval(surface, heuristicMessageTokens(user("c")))!;
-    expect(interval.endSeq).toBe(1); // 尾部保留 c
+describe("selectShadowInterval（按完整轮次保留，2026-11-18）", () => {
+  /** 三轮各一条消息的表面（seq 与 turn/start 序号对齐） */
+  const threeTurns: SurfaceItem[] = [
+    { seq: 0, message: user("a") },
+    { seq: 1, message: user("b") },
+    { seq: 2, message: user("c") },
+  ];
+
+  it("token 预算内多保整轮：预算够两段就整两段保留，保留区从轮边界起", () => {
+    const retain = heuristicMessageTokens(user("b")) + heuristicMessageTokens(user("c"));
+    const interval = selectShadowInterval(threeTurns, [0, 1, 2], retain)!;
+    expect(interval.endSeq).toBe(0); // b、c 整轮保留，a 入压缩区间
+    expect(interval.items).toHaveLength(1);
+  });
+
+  it("装不下即停：预算只够最后一段就停在那，不再吞半轮", () => {
+    const interval = selectShadowInterval(threeTurns, [0, 1, 2], heuristicMessageTokens(user("c")))!;
+    expect(interval.endSeq).toBe(1); // b 段加进来会超预算 → 停，只保 c
     expect(interval.items).toHaveLength(2);
   });
 
-  it("边界回退：不切开 tool-call/result 配对", () => {
+  it("轮内多消息按整轮保留：切点不落轮中间（配对天然完整）", () => {
     const surface: SurfaceItem[] = [
       { seq: 0, message: user("u1") },
       { seq: 1, message: assistantWithCall("c1") },
       { seq: 2, message: toolResult("c1") },
       { seq: 3, message: user("u2") },
     ];
-    // retain 恰为 h(r1)+h(u2)：切点将落在 a1（切开配对）→ 回退到 u1
-    const retain = heuristicMessageTokens(toolResult("c1")) + heuristicMessageTokens(user("u2"));
-    const interval = selectShadowInterval(surface, retain)!;
-    expect(interval.endSeq).toBe(0);
-    // retain 只留 u2：切点落在 r1 之后，a1/r1 整对入区间，无需回退
-    const interval2 = selectShadowInterval(surface, heuristicMessageTokens(user("u2")))!;
-    expect(interval2.endSeq).toBe(2);
+    const interval = selectShadowInterval(surface, [0, 3], heuristicMessageTokens(user("u2")))!;
+    expect(interval.endSeq).toBe(2); // 保留区 = 最后一段整体（u1+a1+r1 入区间）
+    expect(interval.items).toHaveLength(3);
   });
 
-  it("retain=0（溢出路径）也至少保留 1 条", () => {
-    const surface: SurfaceItem[] = [
-      { seq: 0, message: user("a") },
-      { seq: 1, message: user("b") },
-    ];
-    const interval = selectShadowInterval(surface, 0)!;
-    expect(interval.endSeq).toBe(0);
-    expect(selectShadowInterval([surface[0]!], 0)).toBeNull(); // 单条不可压
+  it("retain=0（溢出路径）只保留最后一个 turn 分段", () => {
+    const interval = selectShadowInterval(threeTurns, [0, 1, 2], 0)!;
+    expect(interval.endSeq).toBe(1);
+    expect(selectShadowInterval([threeTurns[0]!], [0], 0)).toBeNull(); // 单条不可压
+    expect(selectShadowInterval(threeTurns, [0], 0)).toBeNull(); // 无轮切点（整面单段）不可压
   });
 });
 
@@ -136,7 +140,7 @@ describe("compactConversation", () => {
     // 投影：遮蔽区间被 checkpoint 替换（checkpoint 末尾带区间回读标注，2026-11-10 Spill 回读）
     const surface = projectSurface(log.readAll());
     expect((surface[0]!.message.content[0] as { text: string }).text).toBe(
-      "# 摘要\n聊了两个问题\n\n〔以上为压缩摘要；序号 0–1 的原文保留在日志中，可用 read_shadow 工具按区间取回〕",
+      "# 摘要\n聊了两个问题\n\n〔以上为压缩摘要；序号 1–2 的原文保留在日志中，可用 read_shadow 工具按区间取回〕",
     );
     expect(surface[surface.length - 1]!.message).toEqual(user("第二个问题"));
   });
@@ -216,9 +220,9 @@ describe("agent 集成：压力与溢出", () => {
   it("压力过阈触发压缩；区间不足时失败仅告警不阻塞 Turn", async () => {
     const log = new InMemorySessionLog(() => 0);
     const mock = createMockLlmAdapter([
-      { kind: "tool-calls", calls: [{ name: "echo", arguments: { text: "hi" } }] }, // step1（带工具，Turn 继续）
-      { kind: "text", text: "# 摘要" }, // 压缩摘要请求
-      { kind: "text", text: "done" }, // step2
+      { kind: "text", text: "第一回合回复" }, // turn1 step1（压力已过阈但单轮历史不可压 → 告警不阻塞）
+      { kind: "text", text: "# 摘要" }, // turn2 step1 前的压缩摘要请求
+      { kind: "text", text: "done" }, // turn2 step1 重build后的正式回复
     ]);
     const agent = createAgent({
       env: fakeEnv(),
@@ -228,17 +232,17 @@ describe("agent 集成：压力与溢出", () => {
       systemPrompt: () => "S",
       tools: [echoTool],
     });
-    agent.followup("x".repeat(200)); // 启发式 ≈58 tokens ≥ 0.8×64
+    agent.followup("x".repeat(200)); // 启发式 ≈58 tokens ≥ 0.8×64；单轮历史无轮切点 → 压缩告警不阻塞
+    await agent.whenIdle();
+    agent.followup("y".repeat(200)); // 两轮历史 → 压缩成功，重建请求
     await agent.whenIdle();
 
-    // 第一步前：单条历史无法压缩 → 告警但不阻塞
-    // 第二步前：历史足够 → 压缩成功，重建请求
     const summaryEvent = log.readAll().find((event) => event.type === "compaction/summary");
     expect(summaryEvent).toBeDefined();
     expect(mock.requests).toHaveLength(3);
     const secondRequest = mock.requests[2]!.messages;
     expect((secondRequest[0]!.content[0] as { text: string }).text).toBe(
-      "# 摘要\n\n〔以上为压缩摘要；序号 1–1 的原文保留在日志中，可用 read_shadow 工具按区间取回〕",
+      "# 摘要\n\n〔以上为压缩摘要；序号 1–3 的原文保留在日志中，可用 read_shadow 工具按区间取回〕",
     );
     const reasons = log.readAll().filter((event) => event.type === "turn/end");
     expect(reasons.every((event) => (event as { reason: string }).reason === "completed")).toBe(true);
@@ -328,10 +332,12 @@ describe("agent 集成：压力与溢出", () => {
 });
 
 describe("requestCompact 回合间隙执行（2026-10-19 手动压缩入口）", () => {
-  /** 长 seed：消息量大到手动压缩（retain = 0.16×400 = 64 token）有可选区间、又小到回合内不过阈（阈值 320） */
+  /** 长 seed：两个完整回合（带轮边界），消息量大到手动压缩（retain = 0.16×400 = 64 token）有可选区间、又小到回合内不过阈（阈值 320） */
   const seedLong = async (log: InMemorySessionLog): Promise<void> => {
+    await log.append({ type: "turn/start", turn: 1 });
     await log.append({ type: "user/message", channel: "followup", message: user("这是一段足够长的第一回合用户消息，用来撑起手动压缩需要遮蔽的历史区间。") });
     await log.append({ type: "assistant/message", message: { role: "assistant", content: [{ type: "text", text: "这是一段足够长的第一回合助手回复，同样用来撑起遮蔽区间的另一半。" }] } });
+    await log.append({ type: "turn/start", turn: 2 });
     await log.append({ type: "user/message", channel: "followup", message: user("这是一段足够长的第二回合用户消息，继续补充历史区间的体量。") });
   };
   const compactToolOf = (agentRef: { current: ReturnType<typeof createAgent> | undefined }): ToolDefinition => ({

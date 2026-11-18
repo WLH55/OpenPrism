@@ -85,12 +85,12 @@ OpenAI 兼容协议（覆盖 DeepSeek/GLM/Qwen/Moonshot/OpenRouter）：SSE 流�
 ### 5.2 压力与触发
 
 - `thresholdTokens = 0.8 × contextWindow`（窗口来自 adapter 模型信息，缺省可配）；每个 step 请求派生前测量，过阈触发压缩；失败仅告警不阻塞 Turn。
-- 溢出错误强制触发（绕过阈值，保留尾部归零）。
+- 溢出错误强制触发（绕过阈值，预算归零——只保留当前回合段）。
 
 ### 5.3 两阶段压缩（先便宜后昂贵）
 
 1. **裁剪**（零成本）：`tool/result` 文本 > 8192 字符 → 头 4096 + 尾 1024 + 占位符 `[... tool result middle pruned ...]`（按 Unicode code point 计量；非文本块不动）；
-2. **摘要**（花 token）：保留尾部 `retainTokens = 0.16 × contextWindow`，从头部选可压缩区间，**边界回退至不切开 tool-call/result 配对**；摘要请求**复用会话前缀**（同 system + tools + 被压区间消息）以保 KV cache 命中，仅在末尾追加一条指令消息；输出结构化 Markdown（任务意图 / 关键概念 / 文件与代码 / 错误与修复 / 未竟事项 / 当前工作 / 下一步 / 关键上下文），要求精确保留路径、命令、错误串、数值。
+2. **摘要**（花 token）：保留尾部 `retainTokens = 0.16 × contextWindow`，从头部选可压缩区间；保留区**按完整轮次累加**（2026-11-18：token 预算为主控、轮边界为切点——从最后一个 turn 分段起整轮并入预算内，装不下即停、至少保留最后一段；轮内 tool-call/result 配对天然完整，溢出路径 `retainTokens: 0` 自然退化为只保当前回合段）；摘要请求**复用会话前缀**（同 system + tools + 被压区间消息）以保 KV cache 命中，仅在末尾追加一条指令消息；输出结构化 Markdown 摘要（harness 缺省六小节领域中立口径；app 层注入个人助理口径的六小节 `PERSONAL_SUMMARY_INSTRUCTION`），要求精确保留日期数值、名称与原话。
 
 checkpoint 消息末尾带遮蔽区间的序号标注（2026-11-10 Spill 回读）：模型由此知道区间原文保留在日志中、可用宿主提供的 read_shadow 类工具按序号区间取回——压缩只改模型可见面，原文永不删除（遮蔽语义）。
 

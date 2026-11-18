@@ -166,7 +166,8 @@ function generateStream(seed: number, turnCount: number): SessionEvent[] {
     // 概率性压缩：用与实现同一套区间选择逻辑，保证生成的遮蔽区间合法
     if (random() < 0.25) {
       const retain = Math.floor(random() * 3) * 10;
-      const interval = selectShadowInterval(state.surface, retain);
+      const turnStarts = state.events.filter((event) => event.type === "turn/start").map((event) => event.seq);
+      const interval = selectShadowInterval(state.surface, turnStarts, retain);
       if (interval) {
         const summary = `# 摘要 t${turn}\n${"概".repeat(20)}`;
         const event: SessionEvent = {

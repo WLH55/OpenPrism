@@ -217,7 +217,7 @@ describe("ConversationStore（批次2：伙伴与装配）", () => {
     await store.send(UID, entry.id, "hi");
     await (await store.agent(UID, entry.id)).whenIdle();
     expect(mock.requests[0]!.system).toContain("OpenPrism");
-    expect(mock.requests[0]!.system).toContain("save_preference");
+    expect(mock.requests[0]!.system).not.toContain("save_preference"); // 守则零工具名（2026-11-18）
     expect(mock.requests[0]!.tools?.map((t) => t.name).sort()).toEqual([
       "cancel_plan", "checkin_plan", "compact", "create_plan", "create_task", "delete_task", "query_ledger", "query_tasks", "read_shadow", "record_flow", "save_preference", "search_memory", "set_conversation_scene", "update_plan", "update_task", "void_flow",
     ]);
@@ -288,7 +288,7 @@ describe("ConversationStore（批次2：伙伴与装配）", () => {
     expect(mock.requests[2]!.system).toContain("温柔版");
   });
 
-  it("能力绑定：tools 开关过滤内置工具；绑技能 → 目录进 system + load_skill 可用", async () => {
+  it("能力绑定：tools 开关过滤内置工具；绑技能 → 目录进回合上下文注入块 + load_skill 可用", async () => {
     const db = testDb();
     const mock = createMockLlmAdapter([{ kind: "fn", fn: async () => ({ message: { role: "assistant", content: [{ type: "text", text: "ok" }] } }) }]);
     const deps = makeDeps(db, mock.adapter as LlmAdapter);
@@ -307,9 +307,13 @@ describe("ConversationStore（批次2：伙伴与装配）", () => {
     await (await store.agent(UID, entry.id)).whenIdle();
     const names = mock.requests[0]!.tools!.map((t) => t.name).sort();
     expect(names).toEqual(["compact", "create_task", "delete_task", "load_skill", "query_ledger", "query_tasks", "read_shadow", "read_skill_file", "save_preference", "search_memory", "update_task"]);
-    expect(mock.requests[0]!.system).toContain("健身复盘");
-    expect(mock.requests[0]!.system).toContain("健身话题");
-    expect(mock.requests[0]!.system).not.toContain("加重要建议"); // 正文不进目录层
+    const userWire = mock.requests[0]!.messages.find((m) => m.role === "user")!;
+    const wireText = JSON.stringify(userWire.content);
+    expect(wireText).toContain("已安装技能"); // 目录在回合上下文注入块（2026-11-18 出 system）
+    expect(wireText).toContain("健身复盘");
+    expect(wireText).toContain("健身话题");
+    expect(wireText).not.toContain("加重要建议"); // 正文不进目录层
+    expect(mock.requests[0]!.system).not.toContain("健身复盘"); // 目录不在 system
   });
 
   it("记忆注入（2026-10-14 回合上下文化）：常驻条目随触发消息 wire 注入且带 <user_memory> 信封；system 不含记忆", async () => {
@@ -826,7 +830,7 @@ describe("回合上下文注入（2026-10-14 前缀缓存稳定化）", () => {
 });
 
 describe("任务触发上下文（2026-10-14）", () => {
-  it("taskFeedContext：钟面行 + 模型身份行 + 记忆召回（query = 触发消息文本），供 main.ts 直投 followup 携带", async () => {
+  it("taskFeedContext：与 send 同口径（钟面 + 模型身份行 + 技能目录 + 记忆召回），供 main.ts 直投 followup 携带", async () => {
     const db = testDb();
     const deps = makeDeps(db, undefined as unknown as LlmAdapter);
     deps.memory.insertItem(UID, { kind: "profile", content: "软件工程师，重复利", origin: "manual", importance: 4 });
@@ -834,9 +838,18 @@ describe("任务触发上下文（2026-10-14）", () => {
       { ...deps.base, agents: deps.agents, skills: deps.skills, mcps: deps.mcps, memory: deps.memory, tasks: deps.tasks, tzOffsetMinutes: () => 480 },
       db,
     );
-    const context = await store.taskFeedContext(UID, "feed-1", "【定时任务触发】睡前提醒");
+    const skill = await deps.skills.create(
+      UID,
+      "---\nname: 睡前复盘\ndescription: 睡前对话复盘\nwhen_to_use: 睡前话题\n---\n\n# 框架\n复盘。",
+    );
+    const coach = await deps.agents.create(UID, { persona: "# 教练\n盯作息。", binding: { skills: [skill.id], mcps: [] } });
+    const entry = await store.create(UID);
+    await store.switchAgent(UID, entry.id, coach.id);
+    const context = await store.taskFeedContext(UID, entry.id, "【定时任务触发】睡前提醒");
     expect(context).toContain("今天是 2026-09-03 周四，用户当地时间 20:00。"); // NOW=UTC 9-3 12:00 + 480min
     expect(context).toContain("当前底座：mock-1"); // 模型身份随任务回合注入（2026-10-19 模型身份可见性）
+    expect(context).toContain("已安装技能"); // 技能目录与 send 同口径（2026-11-18 目录入注入块）
+    expect(context).toContain("睡前复盘");
     expect(context).toContain("软件工程师，重复利"); // 常驻记忆随任务回合注入
   });
 });
@@ -926,8 +939,8 @@ describe("模型身份注入（2026-10-19 模型身份可见性）", () => {
 describe("手动压缩入口（2026-10-19）", () => {
   const step = () => ({ message: { role: "assistant" as const, content: [{ type: "text" as const, text: "ok" }] } });
   // 窗口 8000：阈值 6400 大于装配开销（system 383 + 工具表 ~1670 + 消息）→ 回合内自动压缩不触发；
-  // 保留量 0.16×8000 = 1280 token → 三条长消息（每条约 760 token）让切点落在消息边界上且区间非空
-  // （探针实测装配开销 + selectShadowInterval 边界语义后定的参数：两条长消息时尾部保留会吃掉全部历史）
+  // 保留量 0.16×8000 = 1280 token → 三回合（每回合一条长消息，约 760 token）让保留区停在最后一段、区间非空
+  // （轮边界语义：从最后一段整轮累加、装不下即停——两回合即有可压区间，三回合区间更充裕）
   const LONG = "长".repeat(3000);
 
   it("compactNow：三回合历史后手动压缩成功，compaction/summary 落日志", async () => {

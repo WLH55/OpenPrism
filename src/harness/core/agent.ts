@@ -301,7 +301,7 @@ export function createAgent(config: AgentConfig): Agent {
           normalized?.code === "CONTEXT_WINDOW_EXCEEDED" &&
           overflowRetries < compactionConfig.maxOverflowRetries
         ) {
-          // 溢出单独路由：交压缩（保留尾部归零），替换代数前进才允许重试
+          // 溢出单独路由：交压缩（预算归零，只保当前回合段），替换代数前进才允许重试
           const generationBefore = currentGeneration(log.readAll());
           let changed = false;
           try {
