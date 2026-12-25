@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS ledger_entries (
   ndays       INTEGER,
   times_per_period INTEGER, -- 习惯计划：每周期目标数（day=每日次数；week/month/year=每期不同日数）。NULL=一次性本周期计划（2026-09-30 习惯化）
   details           TEXT,   -- 计划执行内容（2026-10-17 计划执行内容存储与AI读取）：组数×次数/步骤/要点的自由文本，AI 单查全文指导执行
+  weekdays_json     TEXT,   -- 计划星期约束（2026-12-25 Phase 2）：JSON 数组（1=周一…7=周日）
   checkin_plan_id TEXT,
   at          INTEGER,
   done        INTEGER,
@@ -184,7 +185,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   PRIMARY KEY (uid, seq)
 );
 
--- 微信机器人绑定（2026-09-27 iLink 桥）：每用户一个绑定；bot_token 主密钥加密落库
+-- 微信机器人绑定（2026-09-27 iLink 桥；2026-12-25 起应用层已停用，保留表以利回滚）
 CREATE TABLE IF NOT EXISTS wechat_binds (
   uid           TEXT PRIMARY KEY,
   bot_token_enc TEXT NOT NULL,
@@ -192,6 +193,23 @@ CREATE TABLE IF NOT EXISTS wechat_binds (
   ilink_user_id TEXT NOT NULL,
   state         TEXT NOT NULL DEFAULT 'active' CHECK (state IN ('active','expired')),
   bound_ts      INTEGER NOT NULL
+);
+
+-- 企业微信自建应用（微信插件）唯一微信双向通道（2026-12-25 Phase 1 替换 iLink）
+CREATE TABLE IF NOT EXISTS wecom_binds (
+  uid             TEXT PRIMARY KEY,
+  corp_id         TEXT NOT NULL,
+  agent_id        INTEGER NOT NULL,
+  secret_enc      TEXT NOT NULL,
+  token_enc       TEXT NOT NULL,
+  aes_key_enc     TEXT NOT NULL,
+  allow_user      TEXT NOT NULL,
+  enabled         INTEGER NOT NULL DEFAULT 1,
+  created_ts      INTEGER NOT NULL,
+  updated_ts      INTEGER NOT NULL,
+  last_inbound_ts INTEGER,
+  last_push_ts    INTEGER,
+  last_push_err   TEXT
 );
 
 CREATE TABLE IF NOT EXISTS memory_meta (
@@ -206,7 +224,7 @@ CREATE TABLE IF NOT EXISTS memory_meta (
 CREATE TABLE IF NOT EXISTS memory_items (
   uid           TEXT NOT NULL,
   id            TEXT NOT NULL,
-  kind          TEXT NOT NULL CHECK (kind IN ('profile','preference','fact','task','interest')),
+  kind          TEXT NOT NULL CHECK (kind IN ('profile','preference','fact','task','interest','state')),
   status        TEXT NOT NULL CHECK (status IN ('active','superseded','archived','pending')),
   origin        TEXT NOT NULL CHECK (origin IN ('explicit','extracted','manual')),
   topic         TEXT NOT NULL DEFAULT '',
@@ -220,10 +238,20 @@ CREATE TABLE IF NOT EXISTS memory_items (
   expires_at    INTEGER,
   last_used_ts  INTEGER,
   use_count     INTEGER NOT NULL DEFAULT 0,
+  slot_key      TEXT,
+  state_status  TEXT CHECK (state_status IS NULL OR state_status IN ('ongoing','resolved')),
   PRIMARY KEY (uid, id)
 );
 CREATE INDEX IF NOT EXISTS idx_memory_items_key ON memory_items(uid, norm_key, status);
 CREATE INDEX IF NOT EXISTS idx_memory_items_live ON memory_items(uid, status, importance, valid_from);
+
+-- FTS5 倒排索引（2026-12-25 Phase 2，Node 22 原生内置）：仅索引 status='active' 条目，分词为 CJK Bigram + 停用词过滤单字 + ASCII 词
+CREATE VIRTUAL TABLE IF NOT EXISTS memory_items_fts USING fts5(
+  item_id UNINDEXED,
+  uid UNINDEXED,
+  tokens,
+  tokenize='unicode61 remove_diacritics 0'
+);
 
 -- 墓碑：只存指纹与主题（不存原文），阻止后台蒸馏复活用户已删除的记忆
 CREATE TABLE IF NOT EXISTS memory_tombstones (
@@ -383,6 +411,53 @@ function ensureInterestKind(db: DatabaseSync): void {
 }
 
 /**
+ * 存量库 memory_items 的 kind CHECK 补 state + slot_key / state_status 列（2026-12-25 Phase 2）：
+ * 检测建表 SQL 里没有 'state' 即事务重建表；幂等，新库直接跳过。
+ */
+function ensureStateKind(db: DatabaseSync): void {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memory_items'").get() as
+    | { sql: string }
+    | undefined;
+  if (!row || row.sql.includes("'state'")) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(`
+    CREATE TABLE memory_items_rebuild (
+      uid           TEXT NOT NULL,
+      id            TEXT NOT NULL,
+      kind          TEXT NOT NULL CHECK (kind IN ('profile','preference','fact','task','interest','state')),
+      status        TEXT NOT NULL CHECK (status IN ('active','superseded','archived','pending')),
+      origin        TEXT NOT NULL CHECK (origin IN ('explicit','extracted','manual')),
+      topic         TEXT NOT NULL DEFAULT '',
+      norm_key      TEXT NOT NULL,
+      content       TEXT NOT NULL,
+      importance    INTEGER NOT NULL DEFAULT 3 CHECK (importance BETWEEN 1 AND 5),
+      source_ref    TEXT,
+      valid_from    INTEGER NOT NULL,
+      invalid_at    INTEGER,
+      superseded_by TEXT,
+      expires_at    INTEGER,
+      last_used_ts  INTEGER,
+      use_count     INTEGER NOT NULL DEFAULT 0,
+      slot_key      TEXT,
+      state_status  TEXT CHECK (state_status IS NULL OR state_status IN ('ongoing','resolved')),
+      PRIMARY KEY (uid, id)
+    );
+    INSERT INTO memory_items_rebuild (uid, id, kind, status, origin, topic, norm_key, content, importance, source_ref, valid_from, invalid_at, superseded_by, expires_at, last_used_ts, use_count)
+      SELECT uid, id, kind, status, origin, topic, norm_key, content, importance, source_ref, valid_from, invalid_at, superseded_by, expires_at, last_used_ts, use_count FROM memory_items;
+    DROP TABLE memory_items;
+    ALTER TABLE memory_items_rebuild RENAME TO memory_items;
+    CREATE INDEX IF NOT EXISTS idx_memory_items_key ON memory_items(uid, norm_key, status);
+    CREATE INDEX IF NOT EXISTS idx_memory_items_live ON memory_items(uid, status, importance, valid_from);
+  `);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
+/**
  * 存量库 ledger_entries 的 kind CHECK 不含 goal（SQLite 改 CHECK 只能重建表）：
  * 检测建表 SQL 里没有 'goal' 即重建（数据原样搬运 + 重建索引 + 补 goal 列）；幂等，新库直接跳过。
  * 导出仅为迁移测试（test/app-fold-goal.test.ts），调用方只有 openDb。
@@ -487,11 +562,15 @@ export function openDb(dbPath: string): DatabaseSync {
   ensureColumn(db, "users", "emoji", "TEXT NOT NULL DEFAULT ''");
   ensureColumn(db, "users", "color", "TEXT NOT NULL DEFAULT ''");
   ensureInterestKind(db); // 存量库 kind CHECK 补 interest（重建表，幂等）
+  ensureStateKind(db); // 存量库 kind CHECK 补 state + slot_key/state_status（重建表，幂等，2026-12-25 Phase 2）
+  ensureColumn(db, "memory_items", "slot_key", "TEXT");
+  ensureColumn(db, "memory_items", "state_status", "TEXT");
   ensureGoalKind(db); // 存量库 kind CHECK 补 goal + goal 列（重建表，幂等，2026-09-28 B1）
   // 习惯化 + 任务编辑新列（2026-09-30）：必须在 ensureGoalKind 之后——重建会 DROP 原表，先加的列会被带走
   ensureColumn(db, "ledger_entries", "times_per_period", "INTEGER");
   ensureColumn(db, "tasks", "customized", "INTEGER NOT NULL DEFAULT 0");
   ensureColumn(db, "ledger_entries", "details", "TEXT"); // 计划执行内容（2026-10-17 计划执行内容存储与AI读取）
+  ensureColumn(db, "ledger_entries", "weekdays_json", "TEXT"); // 计划星期约束（2026-12-25 Phase 2）
   // 任务微信推送上下文锚（2026-09-30）：空 contextToken 凭空推送 iLink 可拒（ret=-2 prepare failed 实锤），
   // 存最近入站消息的 token 供主动推送复用
   ensureColumn(db, "wechat_binds", "last_context_token", "TEXT");

@@ -52,6 +52,8 @@ export interface ToolResultEvent {
   isError: boolean;
   content: ContentBlock[];
   code?: string;
+  /** 前端回执气泡专用简洁摘要；projectSurface 绝不投影给模型（铁律 2） */
+  uiSummary?: string;
 }
 
 export interface LlmRetryEvent {

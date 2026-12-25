@@ -6,7 +6,7 @@
 
 1. **日志是唯一真相，模型可见面是日志的纯函数投影**。任何时刻把 `conversation_events` 表的全部事件喂给 `deriveMessages`，都能重建当时发给模型的消息列表。修改历史（切换伙伴/模型、热更新人设）不需要改日志，只需换装配参数重投影。
 2. **model-visible means logged**。发给模型的每一个字节都能从日志推导（`test/invariants.test.ts` 守护）。新增模型可见内容的唯一途径：新增日志事件，或在投影里做确定性推导。
-3. **易变内容不进 system**。system 只装跨回合字节稳定的块，为厂商前缀缓存（KV cache）保命；钟面、模型身份行、记忆召回这些每回合都变的内容走「回合上下文」，随 `user/message` 事件的 `context` 字段落日志、只并入最新一条。
+3. **易变内容不进 system**。system 只装跨回合字节稳定的块，为厂商前缀缓存（KV cache）保命；钟面、模型身份行、记忆召回这些每回合都变的内容走「回合上下文」，随 `user/message` 事件的 `context` 字段落日志；2026-12-25 Phase 3 起每回合 `event.context` 保持不可变（不再剥离上一回合注入），以保厂商 KV cache 前缀严格稳定。
 
 ## 1. 九事件词表：为什么是这九个
 
@@ -78,9 +78,9 @@ LlmRequest = {
 <user_memory>…常驻记忆 + 情境召回…</user_memory>  ← 记忆块（词法与向量 RRF 融合，预算 900+600 字）
 ```
 
-它随 `user/message` 事件的 `context` 字段落日志；投影时**只并入最后一条带 context 的用户消息**，历史回合的注入块全部剥离——wire 上至多一个注入块，历史不随回合数膨胀，缓存失配点被压在历史尾部。技能目录只放一行摘要（名字 + 描述 + 何时用），技能全文由模型按需调 `load_skill` 现拉。
+它随 `user/message` 事件的 `context` 字段落日志；2026-12-25 Phase 3 起投影保留每条未遮蔽 `user/message` 自身的 `event.context`（不可变前缀缓存），不再剥离历史回合的注入块。技能目录只放一行摘要（名字 + 描述 + 何时用），技能全文由模型按需调 `load_skill` 现拉。
 
-记忆块的常驻/情境分工：画像、偏好、兴趣常驻（每回合注入，压缩永远碰不到）；事实、任务按本回合用户消息做词法+向量混合召回 top5。偏好的来源是 `save_preference` 工具（显式）与回合结束 90 秒后的提取管线（隐式）。
+记忆块（2026-12-25 Phase 2 升级为三态模型 `slot` / `state`+14d TTL / `fact` 多条共存 + FTS5 BM25 校准融合 + Sticky Query）：画像、偏好、兴趣常驻（溢出条目自动降级回情境候选池）；进行中状态单独成节；相关记忆按本回合用户消息召回。偏好与状态的显式管理走 `save_preference` / `manage_memory`，后台提取仅读取真实用户对话（切断账本/任务与助手回声）。
 
 ## 3. 投影：从日志到 messages
 
@@ -101,7 +101,7 @@ LlmRequest = {
 
 两条规则在投影里每步生效，与压力无关（`PruneConfig` 缺省值）：
 
-1. **超长工具文本头尾截断**：`tool/result` 文本块 > 8192 字符（按 Unicode code point 计）→ 头 4096 + `[... tool result middle pruned ...]` + 尾 1024。首尾信息完整，中段舍弃。
+1. **超长文本头尾截断**：`tool/result` 文本块及非最新回合的历史超大 `file` 文本块 > 8192 字符（按 Unicode code point 计）→ 头 4096 + `[... tool result middle pruned ...]` + 尾 1024。首尾信息完整，中段舍弃。
 2. **图片回合窗口**（`imageTurnWindow: 2`）：只有最近 2 个回合内的图片保留像素，更早回合的 image 块换成占位文本。请求体不随历史图片数线性膨胀；窗口内残存的 blobRef 引用块在每次请求前由 `hydrateImageRefs` 回填 base64。
 
 「恒定生效」是一个明确的实现决定：裁剪规则是日志的纯函数，发出去的内容永远能从日志推导，因此无需为「裁过哪一刀」写任何事件，原则 2 天然满足。
@@ -110,7 +110,7 @@ LlmRequest = {
 
 ### 5.1 三条触发路径
 
-1. **压力检查**：每 step 请求派发前测 `heuristicRequestTokens(system, tools, messages)`（chars/4 + 每内容块 4 + 每消息 4，图片记固定 1024），≥ `0.8 × contextWindow`（窗口来自模型配置，缺省 64000）→ 触发；失败仅告警不阻塞回合
+1. **压力检查**：每 step 请求派发前测 `calibratedRequestTokens`（CJK 1.0 / 非 CJK 0.3 + 历史 `usage.input` 校准锚点，图片记固定 1024）；非 `feed:` 会话受 `workingBudgetTokens: 28_000` 约束，过阈触发压缩；`feed:` 定时提醒会话改用 `maxRecentTurns: 3` 滑动窗口跳过自动压缩；失败仅告警不阻塞回合
 2. **溢出强制**：厂商返回 `CONTEXT_WINDOW_EXCEEDED` → 绕过阈值强制压缩，尾部保留归零（`retainTokens: 0`），代数前进才允许重试一次（不消耗 step 预算）
 3. **手动**：模型调 `compact` 工具（回合结束后的间隙执行，工具在回合内执行而压缩要求日志稳定，故只设标志）或 HTTP `/compact`（要求会话空闲）
 

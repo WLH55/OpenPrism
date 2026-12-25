@@ -151,16 +151,48 @@ export interface WidgetToolsDeps {
 export function createWidgetTools(deps: WidgetToolsDeps): AppTool[] {
   const { store, uid } = deps;
 
+  const resolveWidget = (rawId: string): Widget => {
+    const input = rawId.trim();
+    if (input === "") throw new Error("卡片 id 不能为空");
+    const list = store.list(uid);
+    const exact = list.find((w) => w.id === input);
+    if (exact) return exact;
+    const prefixed = input.startsWith("wid-") ? undefined : list.find((w) => w.id === `wid-${input}`);
+    if (prefixed) return prefixed;
+    const bare = input.startsWith("wid-") ? input.slice(4) : input;
+    const matches =
+      bare.length >= 4
+        ? list.filter((w) => w.id.startsWith(input) || w.id.startsWith(`wid-${bare}`))
+        : [];
+    if (matches.length === 1) return matches[0]!;
+    const candidates = list.slice(0, 5).map((w) => `「${w.title}」(${w.id})`).join("、");
+    if (matches.length > 1) {
+      throw new Error(`卡片 id "${rawId}" 匹配到多张：${matches.slice(0, 5).map((w) => `「${w.title}」(${w.id})`).join("、")}`);
+    }
+    throw new Error(`卡片 "${rawId}" 不存在${candidates ? `；现有卡片：${candidates}` : "（当前没有自定义卡片）"}`);
+  };
+
+  const formatWidgetPayload = (kind: string, payload?: WidgetPayload): string => {
+    if (!payload) return "";
+    if (kind === "progress") {
+      const p = payload as ProgressPayload;
+      return `${p.value}/${p.target}${p.unit ?? ""}`;
+    }
+    const text = (payload as NotePayload).text ?? "";
+    return text.length > 200 ? `${text.slice(0, 200)}…` : text;
+  };
+
   const createWidget: AppTool = {
     name: "create_widget",
     domain: "widget",
+    timeoutMs: 5_000,
     description:
       "在用户的「今天」页驾驶舱创建一张自定义卡片（note 便签 = 标题+正文；progress 进度 = 标题+当前值/目标值）。创建前必须先向用户确认三件事：这张卡的用途、数据从哪来、以后怎么更新——说不清就先问，不要自行编造目标值或进度。卡片是驾驶舱不是便签墙，用户明确要才建。",
     parameters: {
       type: "object",
       required: ["kind", "title", "payload"],
       properties: {
-        kind: { type: "string", description: "note | progress" },
+        kind: { type: "string", enum: ["note", "progress"], description: "note | progress" },
         title: { type: "string", description: "卡片标题（如「《三体》阅读进度」）" },
         payload: {
           type: "object",
@@ -172,17 +204,22 @@ export function createWidgetTools(deps: WidgetToolsDeps): AppTool[] {
       schema: {
         type: "object",
         required: ["id", "kind", "title"],
-        properties: { id: { type: "string" }, kind: { type: "string" }, title: { type: "string" } },
+        properties: { id: { type: "string" }, kind: { type: "string" }, title: { type: "string" }, payload: { type: "object" } },
       },
       render: (_args, value) => {
+        const v = value as { id: string; kind: string; title: string; payload?: WidgetPayload };
+        const detail = formatWidgetPayload(v.kind, v.payload);
+        return [{ type: "text", text: `已在「今天」页创建${v.kind === "progress" ? "进度卡" : "便签卡"}「${v.title}」(${v.id})${detail ? `：${detail}` : ""}` }];
+      },
+      renderForUi: (_args, value) => {
         const v = value as { kind: string; title: string };
-        return [{ type: "text", text: `已在「今天」页创建${v.kind === "progress" ? "进度卡" : "便签卡"}「${v.title}」` }];
+        return `已在「今天」页创建${v.kind === "progress" ? "进度卡" : "便签卡"}「${v.title}」`;
       },
     },
     async execute(args) {
       const input = (args ?? {}) as { kind?: string; title?: string; payload?: unknown };
       const widget = store.create(uid, { kind: String(input.kind ?? ""), title: String(input.title ?? ""), payload: input.payload });
-      return { id: widget.id, kind: widget.kind, title: widget.title };
+      return { id: widget.id, kind: widget.kind, title: widget.title, payload: widget.payload };
     },
     isConcurrencySafe: () => false,
   };
@@ -190,6 +227,7 @@ export function createWidgetTools(deps: WidgetToolsDeps): AppTool[] {
   const updateWidget: AppTool = {
     name: "update_widget",
     domain: "widget",
+    timeoutMs: 5_000,
     description:
       "更新「今天」页的自定义卡片：progress 卡推进度（payload 只传要改的字段，如 {value: 150}）、note 卡改正文，也可改标题。id 在创建回执或 list_widgets 里。",
     parameters: {
@@ -208,15 +246,26 @@ export function createWidgetTools(deps: WidgetToolsDeps): AppTool[] {
         properties: { id: { type: "string" }, title: { type: "string" }, payload: { type: "object" } },
       },
       render: (_args, value) => {
+        const v = value as { id: string; title: string; payload?: { value?: number; target?: number; unit?: string; text?: string } };
+        const detail =
+          v.payload?.value !== undefined
+            ? `（当前 ${v.payload.value}${v.payload.unit ?? ""}/${v.payload.target ?? "?"}）`
+            : v.payload?.text !== undefined
+              ? `：${v.payload.text.slice(0, 200)}`
+              : "";
+        return [{ type: "text", text: `已更新卡片「${v.title}」(${v.id})${detail}` }];
+      },
+      renderForUi: (_args, value) => {
         const v = value as { title: string; payload?: { value?: number; target?: number; unit?: string } };
         const progress = v.payload?.value !== undefined ? `（当前 ${v.payload.value}${v.payload.unit ?? ""}/${v.payload.target ?? "?"}）` : "";
-        return [{ type: "text", text: `已更新卡片「${v.title}」${progress}` }];
+        return `已更新卡片「${v.title}」${progress}`;
       },
     },
     async execute(args) {
       const input = (args ?? {}) as { id?: string; title?: string; payload?: unknown };
       if (input.id === undefined || String(input.id).trim() === "") throw new Error("id 必填");
-      const widget = store.update(uid, String(input.id), {
+      const resolved = resolveWidget(String(input.id));
+      const widget = store.update(uid, resolved.id, {
         ...(input.title !== undefined ? { title: String(input.title) } : {}),
         ...(input.payload !== undefined ? { payload: input.payload } : {}),
       });
@@ -228,6 +277,7 @@ export function createWidgetTools(deps: WidgetToolsDeps): AppTool[] {
   const deleteWidget: AppTool = {
     name: "delete_widget",
     domain: "widget",
+    timeoutMs: 5_000,
     description: "删除「今天」页的自定义卡片。删前告知用户删的是哪张；id 在 list_widgets 里。",
     parameters: {
       type: "object",
@@ -248,8 +298,9 @@ export function createWidgetTools(deps: WidgetToolsDeps): AppTool[] {
     async execute(args) {
       const input = (args ?? {}) as { id?: string };
       if (input.id === undefined || String(input.id).trim() === "") throw new Error("id 必填");
-      store.remove(uid, String(input.id));
-      return { id: String(input.id) };
+      const resolved = resolveWidget(String(input.id));
+      store.remove(uid, resolved.id);
+      return { id: resolved.id };
     },
     isConcurrencySafe: () => false,
   };
@@ -257,7 +308,8 @@ export function createWidgetTools(deps: WidgetToolsDeps): AppTool[] {
   const listWidgets: AppTool = {
     name: "list_widgets",
     domain: "widget",
-    description: "列出「今天」页现有的自定义卡片（标题/类型/当前值）。建卡前先看一眼避免重复建。",
+    timeoutMs: 5_000,
+    description: "列出「今天」页现有的自定义卡片（id/标题/类型/当前值）。建卡前先看一眼避免重复建。",
     parameters: { type: "object", properties: {} },
     output: {
       schema: {
@@ -266,9 +318,17 @@ export function createWidgetTools(deps: WidgetToolsDeps): AppTool[] {
         properties: { widgets: { type: "array", items: { type: "object" } } },
       },
       render: (_args, value) => {
-        const list = (value as { widgets: { id: string; kind: string; title: string }[] }).widgets;
+        const list = (value as { widgets: { id: string; kind: string; title: string; payload?: WidgetPayload }[] }).widgets;
         if (list.length === 0) return [{ type: "text", text: "「今天」页还没有自定义卡片" }];
-        return [{ type: "text", text: `现有 ${list.length} 张卡片：${list.map((w) => `「${w.title}」(${w.kind})`).join("、")}` }];
+        return [{
+          type: "text",
+          text: `现有 ${list.length} 张卡片：\n${list.map((w) => `- ${w.id}｜${w.title}(${w.kind})：${formatWidgetPayload(w.kind, w.payload)}`).join("\n")}`,
+        }];
+      },
+      renderForUi: (_args, value) => {
+        const list = (value as { widgets: { id: string; kind: string; title: string }[] }).widgets;
+        if (list.length === 0) return "「今天」页还没有自定义卡片";
+        return `现有 ${list.length} 张卡片：${list.map((w) => `「${w.title}」(${w.kind})`).join("、")}`;
       },
     },
     async execute() {

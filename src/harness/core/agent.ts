@@ -4,8 +4,8 @@
 // abort 保留部分输出；Turn Budget 用尽补合成 isError（TURN_BUDGET）；max-tokens 粘性；
 // turn-stopping 检查点为可选串行回调；请求组装经 onRequest 拦截、指纹变更落 request/header。
 
-import { compactConversation, DEFAULT_COMPACTION, type CompactOptions, type CompactionConfig, type CompactResult } from "../context/compact";
-import { heuristicRequestTokens } from "../context/meter";
+import { compactConversation, DEFAULT_COMPACTION, effectiveCompactionThreshold, type CompactOptions, type CompactionConfig, type CompactResult } from "../context/compact";
+import { calibratedRequestTokens } from "../context/meter";
 import type { PlatformEnv } from "../env";
 import type { LlmAdapter, LlmRequest, LlmResponse } from "../llm/adapter";
 import { isLlmFailure } from "../llm/errors";
@@ -44,6 +44,8 @@ export interface AgentConfig {
   /** 历史日期锚时区（2026-11-09 时效可见性）：每回合现读的 UTC 偏移分钟数；传了则投影给每条用户消息
    * 正文前注入 〔YYYY-MM-DD 周X〕 行（事件 ts 的投影确定性推导，铁律 2 投影路径）；不传 = 不注入 */
   dateAnchorTz?: () => number;
+  /** 仅投影最近 N 个回合（2026-12-25 Phase 1：定时任务轻量工作面；日志原文永不删除，铁律 2） */
+  maxRecentTurns?: number;
   /** Turn 自然停止前串行回调（无瀑布） */
   onTurnStopping?(context: { reason: TurnEndReason; turn: number }): void | Promise<void>;
 }
@@ -107,7 +109,12 @@ export function createAgent(config: AgentConfig): Agent {
   };
 
   const buildRequest = (): LlmRequest => {
-    const surface = projectSurface(log.readAll(), DEFAULT_PRUNE, config.dateAnchorTz?.());
+    const surface = projectSurface(
+      log.readAll(),
+      DEFAULT_PRUNE,
+      config.dateAnchorTz?.(),
+      config.maxRecentTurns !== undefined ? { maxRecentTurns: config.maxRecentTurns } : undefined,
+    );
     return {
       provider: config.model.provider,
       model: config.model.model,
@@ -151,6 +158,9 @@ export function createAgent(config: AgentConfig): Agent {
     system: request.system,
     tools: request.tools ?? [],
     config: compactionConfig,
+    prune: DEFAULT_PRUNE,
+    ...(config.maxRecentTurns !== undefined ? { maxRecentTurns: config.maxRecentTurns } : {}),
+    ...(config.dateAnchorTz !== undefined ? { dateAnchorTz: config.dateAnchorTz() } : {}),
     ...(turnAbort?.signal ? { signal: turnAbort.signal } : {}),
   });
 
@@ -172,6 +182,7 @@ export function createAgent(config: AgentConfig): Agent {
     compacting = true;
     try {
       await compactConversation(compactDeps(request), { force: true });
+      consecutiveCompactFailures = 0; // 手动压缩成功解除熔断
       emit({ type: "compaction", ok: true });
     } catch (error) {
       emit({ type: "compaction", ok: false, error: String((error as Error)?.message ?? error) });
@@ -183,16 +194,32 @@ export function createAgent(config: AgentConfig): Agent {
 
   // 回合间隙压缩标志（2026-10-19 手动压缩入口）：回合内的工具经 requestCompact() 设置，driver 在本回合结束后执行
   let pendingCompact = false;
+  // 阈值路径连续失败熔断（2026-12-25 Phase 1）：满上限后本回合及后续自动路径暂停，手动/溢出不受限
+  let consecutiveCompactFailures = 0;
 
-  // 压力检查（设计 §5.2）：过阈触发压缩；失败仅告警不阻塞 Turn
+  // 压力检查（设计 §5.2）：过阈触发压缩；失败仅告警不阻塞 Turn，连续失败达上限则熔断
   const maybeCompact = async (request: LlmRequest): Promise<boolean> => {
-    const tokens = heuristicRequestTokens(request.system, request.tools ?? [], request.messages);
-    if (tokens < compactionConfig.thresholdRatio * compactionConfig.contextWindow) return false;
+    // 滑窗会话（如 feed: maxRecentTurns=3）仅投影末 N 轮，自动摘要落在窗口外对模型不可见且徒耗请求
+    if (config.maxRecentTurns !== undefined) return false;
+    const maxFailures = compactionConfig.maxConsecutiveCompactionFailures;
+    if (maxFailures > 0 && consecutiveCompactFailures >= maxFailures) return false;
+    const tokens = calibratedRequestTokens(
+      log.readAll(),
+      request.system,
+      request.tools ?? [],
+      request.messages,
+      request.maxTokens ?? 0,
+      DEFAULT_PRUNE,
+      config.maxRecentTurns,
+    );
+    if (tokens < effectiveCompactionThreshold(compactionConfig)) return false;
     try {
       const result = await runCompact(request, {});
+      consecutiveCompactFailures = 0;
       if (result.changed) emit({ type: "compaction", ok: true });
       return result.changed;
     } catch (error) {
+      consecutiveCompactFailures += 1;
       emit({
         type: "compaction",
         ok: false,
@@ -310,6 +337,7 @@ export function createAgent(config: AgentConfig): Agent {
             changed = false;
           }
           if (changed && currentGeneration(log.readAll()) > generationBefore) {
+            consecutiveCompactFailures = 0; // 溢出压缩成功解除熔断
             overflowRetries += 1;
             continue; // 重建请求重试本步（不消耗 step 预算）
           }
@@ -375,6 +403,7 @@ export function createAgent(config: AgentConfig): Agent {
             isError: outcome.isError,
             content: outcome.content,
             ...(outcome.code !== undefined ? { code: outcome.code } : {}),
+            ...(outcome.uiSummary !== undefined ? { uiSummary: outcome.uiSummary } : {}),
           });
           emit({
             type: "tool-result",
@@ -382,6 +411,7 @@ export function createAgent(config: AgentConfig): Agent {
             isError: outcome.isError,
             content: outcome.content,
             ...(outcome.code !== undefined ? { code: outcome.code } : {}),
+            ...(outcome.uiSummary !== undefined ? { uiSummary: outcome.uiSummary } : {}),
           });
         },
       });

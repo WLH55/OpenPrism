@@ -4,7 +4,7 @@
 import { testDb } from "./helpers-db";
 import { Ledger } from "../src/app/ledger";
 import { TaskStore, createTaskTools } from "../src/app/tasks";
-import { MemoryStore, createSavePreferenceTool, createSearchMemoryTool } from "../src/app/memory";
+import { MemoryStore, createManageMemoryTool, createSavePreferenceTool, createSearchMemoryTool } from "../src/app/memory";
 import { WidgetStore, createWidgetTools } from "../src/app/widgets";
 import { createLedgerTools, type AppTool } from "../src/app/tools";
 import { createSceneTools } from "../src/app/conversations";
@@ -36,6 +36,7 @@ export async function allAppTools(): Promise<AppTool[]> {
     ...createLedgerTools({ ledger, now, tzOffsetMinutes: () => 480 }),
     ...createTaskTools({ store: tasks, uid: "u1", now, tzOffsetMinutes: 480 }),
     createSavePreferenceTool({ store: memory, uid: "u1", now }),
+    createManageMemoryTool({ store: memory, uid: "u1", now }),
     createSearchMemoryTool({ store: memory, uid: "u1" }),
     ...createWidgetTools({ store: widgets, uid: "u1" }),
     ...createSceneTools({ uid: "u1", cid: "c1", setScene: async () => undefined }),

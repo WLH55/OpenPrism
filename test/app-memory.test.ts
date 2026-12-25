@@ -53,7 +53,7 @@ describe("纯函数群", () => {
 });
 
 describe("insertItem 生命周期", () => {
-  it("创建 active；同键同内容幂等 duplicate；同主题新说法 supersede 旧条", () => {
+  it("创建 active；同键同内容幂等 duplicate；单值槽位覆写 supersede 旧条，同主题多 fact 并存", () => {
     const s = store();
     const first = s.insertItem("u1", { kind: "fact", content: "生产库用的是 MySQL", topic: "在用的数据库", origin: "extracted" });
     expect(first.outcome).toBe("created");
@@ -61,13 +61,19 @@ describe("insertItem 生命周期", () => {
     const again = s.insertItem("u1", { kind: "fact", content: "生产库用的是 MySQL", topic: "在用的数据库", origin: "extracted" });
     expect(again.outcome).toBe("duplicate");
     expect(again.item?.id).toBe(first.item?.id);
-    const newer = s.insertItem("u1", { kind: "fact", content: "生产库已迁到 PostgreSQL", topic: "在用的数据库", origin: "extracted" });
-    expect(newer.outcome).toBe("created");
-    const old = s.getItem("u1", first.item!.id)!;
+    // fact 不再按 topic 单槽互杀：同主题多事实并存
+    const coexist = s.insertItem("u1", { kind: "fact", content: "缓存层用的是 Redis", topic: "在用的数据库", origin: "extracted" });
+    expect(coexist.outcome).toBe("created");
+    expect(s.getItem("u1", first.item!.id)!.status).toBe("active");
+    expect(s.getItem("u1", coexist.item!.id)!.status).toBe("active");
+    // 显式 slotKey（单值槽位）才覆写 supersede 旧条
+    const slot1 = s.insertItem("u1", { kind: "profile", slotKey: "primary_db", content: "主力库 MySQL", origin: "extracted" });
+    const slot2 = s.insertItem("u1", { kind: "profile", slotKey: "primary_db", content: "主力库 PostgreSQL", origin: "extracted" });
+    const old = s.getItem("u1", slot1.item!.id)!;
     expect(old.status).toBe("superseded");
-    expect(old.supersededBy).toBe(newer.item!.id);
-    expect(old.invalidAt).toBeDefined(); // 审计链：旧条保留内容 + invalid_at
-    expect(newer.item?.status).toBe("active");
+    expect(old.supersededBy).toBe(slot2.item!.id);
+    expect(old.invalidAt).toBeDefined();
+    expect(slot2.item?.status).toBe("active");
   });
 
   it("inferred → pending（永不注入）；confirmItem 转正", () => {
@@ -145,12 +151,14 @@ describe("recallBlockSync（注入 = 纯函数）", () => {
     expect(s.recallBlockSync("u2")).toBe(""); // 无记忆空串
   });
 
-  it("同输入同输出 + touchUsed 计数（铁律 2 可重建）", () => {
+  it("同输入同输出 + touchUsed 缓冲落盘（热路径零同步写，flushTouchBuffer 事务批量提交）", () => {
     const s = store();
     s.insertItem("u1", { kind: "fact", content: "生产库用的是 PostgreSQL", topic: "数据库", origin: "extracted" });
     const a = s.recallBlockSync("u1", "查数据库");
     const b = s.recallBlockSync("u1", "查数据库");
     expect(a).toBe(b);
+    expect(s.listItems("u1")[0]!.useCount).toBe(0); // flush 前未同步写库
+    s.flushTouchBuffer();
     const item = s.listItems("u1")[0]!;
     expect(item.useCount).toBeGreaterThanOrEqual(1);
   });
@@ -186,9 +194,9 @@ describe("工具", () => {
 
   it("search_memory 给 id：返回本条 + supersede 链邻接（带 id/status）；query 与 id 全缺抛错", async () => {
     const s = store();
-    const a = s.insertItem("u1", { kind: "fact", content: "用户在学钢琴", topic: "爱好", origin: "extracted" });
-    const b = s.insertItem("u1", { kind: "fact", content: "用户在学爵士钢琴", topic: "爱好", origin: "extracted" }); // 同 normKey → supersede a
-    const c = s.insertItem("u1", { kind: "fact", content: "用户改学吉他了", topic: "爱好", origin: "extracted" }); // 再顶替 b
+    const a = s.insertItem("u1", { kind: "fact", slotKey: "hobby", content: "用户在学钢琴", topic: "爱好", origin: "extracted" });
+    const b = s.insertItem("u1", { kind: "fact", slotKey: "hobby", content: "用户在学爵士钢琴", topic: "爱好", origin: "extracted" }); // 同 slotKey → supersede a
+    const c = s.insertItem("u1", { kind: "fact", slotKey: "hobby", content: "用户改学吉他了", topic: "爱好", origin: "extracted" }); // 再顶替 b
     expect(a.outcome).toBe("created");
     const tool = createSearchMemoryTool({ store: s, uid: "u1" });
     const byId = (await tool.execute({ id: b.item!.id }, {} as never)) as { results: string[] };
@@ -207,8 +215,8 @@ describe("工具", () => {
 describe("searchMemoryById 与注入 id 前缀（2026-11-10 链式召回）", () => {
   it("按 id 精查任意 status 条目 + 链邻接按旧→新；注入块条目行带 [id] 前缀", () => {
     const s = store();
-    const first = s.insertItem("u1", { kind: "fact", content: "健身目标是减脂", topic: "健身", origin: "extracted" });
-    const second = s.insertItem("u1", { kind: "fact", content: "健身目标改为增肌", topic: "健身", origin: "extracted" });
+    const first = s.insertItem("u1", { kind: "fact", slotKey: "fitness_goal", content: "健身目标是减脂", topic: "健身", origin: "extracted" });
+    const second = s.insertItem("u1", { kind: "fact", slotKey: "fitness_goal", content: "健身目标改为增肌", topic: "健身", origin: "extracted" });
     const mid = second.item!;
     const deep = s.searchMemoryById("u1", mid.id);
     expect(deep.item?.id).toBe(mid.id);

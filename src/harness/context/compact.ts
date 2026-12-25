@@ -5,12 +5,13 @@
 
 import type { LlmAdapter, LlmRequest, ToolPublicSchema } from "../llm/adapter";
 import { llmFailure } from "../llm/errors";
+import { DEFAULT_RETRY_POLICY, withRetry, type RetryPolicy } from "../retry/retry";
 import type { SessionLog } from "../session/log";
 import type { SessionEvent } from "../session/events";
-import { projectSurface, type SurfaceItem } from "../session/project";
+import { DEFAULT_PRUNE, projectSurface, summaryCheckpointMessage, type PruneConfig, type SurfaceItem } from "../session/project";
 import { currentGeneration } from "../session/queries";
 import type { Message, UserMessage } from "../types";
-import { heuristicMessageTokens, heuristicRequestTokens } from "./meter";
+import { calibratedRequestTokens, heuristicMessageTokens, heuristicRequestTokens } from "./meter";
 
 export interface CompactionConfig {
   contextWindow: number;
@@ -18,6 +19,10 @@ export interface CompactionConfig {
   retainRatio: number; // 0.16
   summaryMaxTokens: number;
   maxOverflowRetries: number;
+  /** 热工作区上限（2026-12-25 Phase 1）：有效阈值 = min(thresholdRatio × contextWindow, workingBudgetTokens) */
+  workingBudgetTokens?: number;
+  /** 自动压缩（阈值路径）连续失败熔断阈值，默认 3；0 = 不熔断 */
+  maxConsecutiveCompactionFailures: number;
   /** 摘要指令（2026-10-19 指令可配置）：缺省为领域中立口径，app 层注入自身定位的口径 */
   summaryInstruction: string;
 }
@@ -28,6 +33,7 @@ export const DEFAULT_COMPACTION: CompactionConfig = {
   retainRatio: 0.16,
   summaryMaxTokens: 2048,
   maxOverflowRetries: 1,
+  maxConsecutiveCompactionFailures: 3,
   summaryInstruction: `请把以上对话历史压缩为一份结构化 Markdown 摘要，供后续对话作为唯一的历史记忆。严格按以下小节输出：
 
 # 对话主题与意图
@@ -48,6 +54,11 @@ export interface CompactDeps {
   tools: ToolPublicSchema[];
   config: CompactionConfig;
   signal?: AbortSignal;
+  /** 与对话请求保持同一投影日期锚、裁剪参数及滑窗轮数，保 KV cache 前缀一致且摘要看得见历史日期 */
+  dateAnchorTz?: number;
+  prune?: PruneConfig;
+  maxRecentTurns?: number;
+  retryPolicy?: RetryPolicy;
 }
 
 export interface CompactOptions {
@@ -61,10 +72,6 @@ export interface CompactResult {
   changed: boolean;
   /** 提交后的替换代数 */
   generation: number;
-}
-
-function summaryCheckpoint(summary: string): UserMessage {
-  return { role: "user", content: [{ type: "text", text: summary }] };
 }
 
 /** 表面按轮分段（2026-11-18 轮次保留）：每个 turn/start 之后的第一条消息开启新段。
@@ -109,17 +116,66 @@ export function selectShadowInterval(surface: SurfaceItem[], turnStarts: number[
   return { startSeq: surface[0]!.seq, endSeq: surface[start - 1]!.seq, items: surface.slice(0, start) };
 }
 
-async function requestSummary(deps: CompactDeps, intervalMessages: Message[]): Promise<string> {
+export function effectiveCompactionThreshold(config: CompactionConfig): number {
+  const ratioCap = config.thresholdRatio * config.contextWindow;
+  return config.workingBudgetTokens !== undefined ? Math.min(ratioCap, config.workingBudgetTokens) : ratioCap;
+}
+
+/** 把消息序列按 tool_call / tool_result 不可拆原子组切分（遵守铁律 3：不拆开配对） */
+function groupAtomicMessages(messages: Message[]): Message[][] {
+  const groups: Message[][] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
+    if (msg.role === "assistant" && msg.content.some((b) => b.type === "tool_call")) {
+      const group: Message[] = [msg];
+      while (i + 1 < messages.length && messages[i + 1]!.role === "tool_result") {
+        i += 1;
+        group.push(messages[i]!);
+      }
+      groups.push(group);
+    } else {
+      groups.push([msg]);
+    }
+  }
+  return groups;
+}
+
+/** 溢出兜底时从 surface 尾部回退到完整的原子组起点（保 tool_call/result 配对及共享 seq 不拆分） */
+function lastAtomicSurfaceStart(surface: SurfaceItem[]): number {
+  let cut = surface.length - 1;
+  while (cut > 0) {
+    const cur = surface[cut]!;
+    const prev = surface[cut - 1]!;
+    if (prev.seq === cur.seq) {
+      cut -= 1;
+      continue;
+    }
+    if (cur.message.role === "tool_result") {
+      cut -= 1;
+      continue;
+    }
+    break;
+  }
+  return cut;
+}
+
+async function requestSummaryOnce(deps: CompactDeps, intervalMessages: Message[], reuseToolsPrefix = true): Promise<string> {
   const instruction: UserMessage = { role: "user", content: [{ type: "text", text: deps.config.summaryInstruction }] };
+  const tools = reuseToolsPrefix ? deps.tools : [];
   const request: LlmRequest = {
     provider: deps.model.provider,
     model: deps.model.model,
     system: deps.system,
     messages: [...intervalMessages, instruction],
-    tools: deps.tools, // 复用会话前缀以保 KV cache 命中
+    tools, // 单次摘要复用会话前缀保 KV cache；分块滚动后段前缀已变可省略 tools 省窗
+    ...(tools.length > 0 ? { toolChoice: "none" as const } : {}), // 禁止摘要请求误调工具导致空文本失败
     maxTokens: deps.config.summaryMaxTokens,
   };
-  const response = await deps.adapter.complete(request, { signal: deps.signal });
+  const policy: RetryPolicy = deps.retryPolicy ?? { ...DEFAULT_RETRY_POLICY, maxRetries: 2 };
+  const response = await withRetry(() => deps.adapter.complete(request, { signal: deps.signal }), {
+    policy,
+    usedRetries: 0,
+  });
   const text = response.message.content
     .filter((b): b is { type: "text"; text: string } => b.type === "text")
     .map((b) => b.text)
@@ -131,6 +187,55 @@ async function requestSummary(deps: CompactDeps, intervalMessages: Message[]): P
   return text;
 }
 
+/** 摘要请求：区间装得下安全预算则单次复用前缀请求；超窗时按原子组（不拆 tool_call/result）分块滚动摘要 */
+async function requestSummary(deps: CompactDeps, intervalMessages: Message[]): Promise<string> {
+  const instructionTokens = heuristicTextTokensSafe(deps.config.summaryInstruction);
+  const fullBaseTokens = heuristicRequestTokens(deps.system, deps.tools, [], deps.config.summaryMaxTokens) + instructionTokens;
+  const windowCap = Math.floor(deps.config.contextWindow * 0.85);
+  const fullBudget = windowCap - fullBaseTokens;
+  const intervalTokens = intervalMessages.reduce((sum, m) => sum + heuristicMessageTokens(m), 0);
+  if ((fullBudget > 0 && intervalTokens <= fullBudget) || intervalMessages.length < 2) {
+    return requestSummaryOnce(deps, intervalMessages, true);
+  }
+
+  // 分块路径：首块仍可带 tools，后续块前缀已变不再携 tools 以释放窗口余量
+  const slimBaseTokens = heuristicRequestTokens(deps.system, [], [], deps.config.summaryMaxTokens) + instructionTokens;
+  const slimBudget = windowCap - slimBaseTokens;
+  const safeBudget = slimBudget > 0 ? slimBudget : Math.max(256, Math.floor(deps.config.contextWindow * 0.5));
+
+  const groups = groupAtomicMessages(intervalMessages);
+  let rolling = "";
+  let chunk: Message[] = [];
+  let chunkTokens = 0;
+  let chunkIndex = 0;
+  const flushChunk = async () => {
+    if (chunk.length === 0) return;
+    const input: Message[] = rolling
+      ? [{ role: "user", content: [{ type: "text", text: `【前段已压缩摘要】\n${rolling}` }] }, ...chunk]
+      : chunk;
+    const reuseTools = chunkIndex === 0 && fullBudget >= chunkTokens;
+    rolling = await requestSummaryOnce(deps, input, reuseTools);
+    chunk = [];
+    chunkTokens = 0;
+    chunkIndex += 1;
+  };
+  for (const group of groups) {
+    const groupTokens = group.reduce((sum, m) => sum + heuristicMessageTokens(m), 0);
+    const reserve = rolling ? heuristicTextTokensSafe(rolling) + 32 : 0;
+    if (chunk.length > 0 && chunkTokens + groupTokens + reserve > safeBudget) {
+      await flushChunk();
+    }
+    chunk.push(...group);
+    chunkTokens += groupTokens;
+  }
+  await flushChunk();
+  return rolling;
+}
+
+function heuristicTextTokensSafe(text: string): number {
+  return heuristicMessageTokens({ role: "user", content: [{ type: "text", text }] });
+}
+
 function surfaceSignature(surface: SurfaceItem[]): string {
   return surface.map((item) => item.seq).join(",");
 }
@@ -138,19 +243,46 @@ function surfaceSignature(surface: SurfaceItem[]): string {
 export async function compactConversation(deps: CompactDeps, options: CompactOptions = {}): Promise<CompactResult> {
   const events: SessionEvent[] = deps.sessionLog.readAll();
   const generationBefore = currentGeneration(events);
-  const surface = projectSurface(events);
+  const prune = deps.prune ?? DEFAULT_PRUNE;
+  const surfaceOpts = deps.maxRecentTurns !== undefined ? { maxRecentTurns: deps.maxRecentTurns } : undefined;
+  const surface = projectSurface(events, prune, deps.dateAnchorTz, surfaceOpts);
 
-  // 阶段一（裁剪）恒在投影里生效，这里直接按投影后的压力判断
-  const pressure = heuristicRequestTokens(deps.system, deps.tools, surface.map((it) => it.message));
-  const threshold = deps.config.thresholdRatio * deps.config.contextWindow;
+  // 阶段一（裁剪）恒在投影里生效，压力优先使用日志精确 usage 校准轨
+  const pressure = calibratedRequestTokens(
+    events,
+    deps.system,
+    deps.tools,
+    surface.map((it) => it.message),
+    deps.config.summaryMaxTokens,
+    prune,
+    deps.maxRecentTurns,
+  );
+  const threshold = effectiveCompactionThreshold(deps.config);
   if (!options.force && pressure < threshold) {
     return { changed: false, generation: generationBefore };
   }
 
+  // 当 workingBudgetTokens 把阈值收紧到大窗的 retainRatio 以下时，按有效阈值的 25% 同步收敛保留区，避免永久 nothing compressible
   const retainTokens =
-    options.retainTokens ?? Math.round(deps.config.retainRatio * deps.config.contextWindow);
+    options.retainTokens ??
+    Math.min(
+      Math.round(deps.config.retainRatio * deps.config.contextWindow),
+      Math.floor(threshold * 0.25),
+    );
   const turnStarts = events.filter((event) => event.type === "turn/start").map((event) => event.seq);
-  const interval = selectShadowInterval(surface, turnStarts, retainTokens);
+  let interval = selectShadowInterval(surface, turnStarts, retainTokens);
+  // 溢出逃生：单轮超窗导致轮边界切不动时，仅在完整原子组（含 tool_call/result 与同 seq）边界上切出头部，严禁破配对
+  if (!interval && options.force && options.retainTokens === 0 && surface.length >= 2) {
+    const cut = lastAtomicSurfaceStart(surface);
+    if (cut > 0) {
+      const fallbackItems = surface.slice(0, cut);
+      interval = {
+        startSeq: fallbackItems[0]!.seq,
+        endSeq: fallbackItems[fallbackItems.length - 1]!.seq,
+        items: fallbackItems,
+      };
+    }
+  }
   if (!interval) {
     throw new Error("compaction: nothing compressible (surface too small or retention consumes all)");
   }
@@ -160,14 +292,14 @@ export async function compactConversation(deps: CompactDeps, options: CompactOpt
 
   // 稳定性检查：摘要期间 Surface 变更则放弃提交（事务，设计 §5.4）
   const eventsNow = deps.sessionLog.readAll();
-  const surfaceNow = projectSurface(eventsNow);
+  const surfaceNow = projectSurface(eventsNow, prune, deps.dateAnchorTz, surfaceOpts);
   if (surfaceSignature(surfaceNow) !== surfaceSignature(surface)) {
     return { changed: false, generation: generationBefore };
   }
 
-  // shrink 校验：摘要 token 必须严格小于被遮蔽区间
+  // shrink 校验：按含回读标注的完整 checkpoint 计量，防止临界区间越压越大
   const intervalTokens = interval.items.reduce((sum, it) => sum + heuristicMessageTokens(it.message), 0);
-  const summaryTokens = heuristicMessageTokens(summaryCheckpoint(summary));
+  const summaryTokens = heuristicMessageTokens(summaryCheckpointMessage(summary, [interval.startSeq, interval.endSeq]));
   if (summaryTokens >= intervalTokens) {
     throw new Error(
       `compaction: shrink validation failed (summary ${summaryTokens} >= shadowed ${intervalTokens})`,

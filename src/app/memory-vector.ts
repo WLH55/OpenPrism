@@ -147,16 +147,16 @@ export function createMemoryVector(deps: MemoryVectorDeps) {
     return vector;
   }
 
-  /** 候选条目池行集（附 embedding 列）；stale 判定在 JS（指纹/维度不匹配按缺失处理） */
-  function candidateRows(uid: string, tag: string, scope: "situational" | "all"): ItemEmbedRow[] {
-    const situationalFilter = scope === "situational" ? "AND i.kind IN ('fact','task') AND i.origin = 'extracted'" : "";
+  /** 候选条目池行集（附 embedding 列）；situational 也纳入全部 active 未过期条目（由 recallBlockSync 排除已注入的 residentIds，消除常驻溢出盲区） */
+  function candidateRows(uid: string, tag: string, _scope: "situational" | "all"): ItemEmbedRow[] {
     return deps.db
       .prepare(
         `SELECT i.id, i.kind, i.topic, i.content, e.source_fingerprint AS e_fp, e.vector AS e_vector, e.dims AS e_dims
          FROM memory_items i
          LEFT JOIN memory_item_embeddings e ON e.uid = i.uid AND e.item_id = i.id AND e.model_id = ?
-         WHERE i.uid = ? AND i.status = 'active' AND (i.expires_at IS NULL OR i.expires_at > ?) ${situationalFilter}
-         LIMIT 400`,
+         WHERE i.uid = ? AND i.status = 'active' AND (i.expires_at IS NULL OR i.expires_at > ?)
+         ORDER BY i.importance DESC, i.valid_from DESC
+         LIMIT 500`,
       )
       .all(tag, uid, deps.now()) as unknown as ItemEmbedRow[];
   }

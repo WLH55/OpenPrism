@@ -58,6 +58,8 @@ export interface TodayPlanView {
   hasDetails?: boolean;
   /** 执行内容全文（仅 HTTP 面 includePlanDetails=true 时出现；模型面 query_ledger what=today 永不带） */
   details?: string;
+  /** 仅在这些星期执行（1=周一 … 7=周日） */
+  weekdays?: number[];
 }
 
 export type PlanState = "overdue" | "dueToday" | "doing" | "todo" | "upcoming" | "done";
@@ -139,9 +141,18 @@ export function habitPeriodCount(
   return days.size;
 }
 
+/** 星期约束判定（1=周一 … 7=周日）：未设置 weekdays 时恒为 true */
+export function planMatchesTodayWeekday(plan: Pick<PlanRecord, "weekdays">, now: number, tzOffsetMinutes: number): boolean {
+  if (!plan.weekdays || plan.weekdays.length === 0) return true;
+  const jsDay = localParts(now, tzOffsetMinutes).weekday; // 0=周日 … 6=周六
+  const isoDay = jsDay === 0 ? 7 : jsDay;
+  return plan.weekdays.includes(isoDay);
+}
+
 /** 计划是否覆盖"今天"：scope 决定周期（创建 ts = 周期锚点）；
- *  习惯计划（timesPerPeriod）跨周期续期，永远覆盖今天（2026-09-30 习惯化） */
+ *  习惯计划（timesPerPeriod）跨周期续期，永远覆盖今天（2026-09-30 习惯化）；设置了 weekdays 则再按今天星期过滤 */
 export function planScopeCoversToday(plan: PlanRecord, now: number, tzOffsetMinutes: number): boolean {
+  if (!planMatchesTodayWeekday(plan, now, tzOffsetMinutes)) return false;
   if (isHabitPlan(plan)) return true;
   const todayKey = dayKey(now, tzOffsetMinutes);
   const createdKey = dayKey(plan.ts, tzOffsetMinutes);
@@ -165,125 +176,186 @@ export function planScopeCoversToday(plan: PlanRecord, now: number, tzOffsetMinu
 }
 
 export function todayView(records: LedgerRecord[], now: number, tzOffsetMinutes = 0, options?: { includePlanDetails?: boolean }): TodayView {
-  const active = records.filter((r) => r.kind !== "void") as Array<FlowRecord | PlanRecord | CheckinRecord>;
-  const voidedSeqs = new Set(
-    records.filter((r): r is Extract<LedgerRecord, { kind: "void" }> => r.kind === "void").map((r) => r.targetSeq),
-  );
-  const live = active.filter((r) => !voidedSeqs.has(r.seq));
-
+  // 单遍 O(N) 索引（2026-12-25 Phase 3）：淘汰原 O(P×N) 多次全量扫账本
+  const voidedSeqs = new Set<number>();
+  for (const r of records) {
+    if (r.kind === "void") voidedSeqs.add(r.targetSeq);
+  }
   const todayK = dayKey(now, tzOffsetMinutes);
-  const isToday = (ts: number) => dayKey(ts, tzOffsetMinutes) === todayK;
-
-  const flows = live
-    .filter((r): r is FlowRecord => r.kind === "event" && isToday(r.time))
-    .sort((a, b) => a.time - b.time || a.seq - b.seq)
-    .map(({ seq, time, category, note, value, unit }) => ({ seq, time, category, ...(note !== undefined ? { note } : {}), ...(value !== undefined ? { value } : {}), ...(unit !== undefined ? { unit } : {}) }));
-
-  const checkinsToday = live.filter((r): r is CheckinRecord => r.kind === "checkin" && r.done && isToday(r.at));
-  // doneEver（打过一次就算）+ 存活 done 打卡 seq + 最新完成时刻 + 最近打卡凭据：deadline 型的完成判定/撤销/完成视图排序同源
+  const todayStr = dateString(localParts(now, tzOffsetMinutes));
+  const flows: TodayFlowView[] = [];
+  const totals = new Map<string, { total: number; count: number }>();
+  const daysWithFlow = new Set<number>();
+  const activePlans: PlanRecord[] = [];
   const doneEver = new Set<string>();
   const doneSeqsByPlan = new Map<string, number[]>();
   const lastDoneAt = new Map<string, number>();
-  const checkinsByPlan = new Map<string, { seq: number; at: number }[]>();
-  for (const r of live) {
-    if (r.kind !== "checkin" || !r.done) continue;
-    doneEver.add(r.planId);
-    const list = doneSeqsByPlan.get(r.planId) ?? [];
-    list.push(r.seq);
-    doneSeqsByPlan.set(r.planId, list);
-    const pairs = checkinsByPlan.get(r.planId) ?? [];
-    pairs.push({ seq: r.seq, at: r.at });
-    checkinsByPlan.set(r.planId, pairs);
-    lastDoneAt.set(r.planId, Math.max(lastDoneAt.get(r.planId) ?? 0, r.at));
-  }
-  const todayStr = dateString(localParts(now, tzOffsetMinutes));
-  // 周期计划"本周期内"是否已有打卡（不含今天）——区分 待做 / 进行中
-  const periodHasCheckin = (plan: PlanRecord): boolean =>
-    live.some((r) => r.kind === "checkin" && r.done && r.planId === plan.planId && planScopeCoversToday(plan, r.at, tzOffsetMinutes) && !isToday(r.at));
-  const stateOf = (plan: PlanRecord, doneToday: boolean): PlanState => {
-    if (plan.scope === "deadline") {
-      if (doneEver.has(plan.planId)) return "done";
-      if (plan.due !== undefined && plan.due < todayStr) return "overdue";
-      if (plan.due === todayStr) return "dueToday";
-      return "upcoming";
-    }
-    if (doneToday) return "done";
-    return periodHasCheckin(plan) ? "doing" : "todo";
-  };
-  // 列表成员（2026-09-29 B4 全量收编）：覆盖今天的周期计划 + 全部 deadline（含已完成且 due 已过的——
-  // 「已完成」视图要看存档；默认视图的防刷屏改由前端按范围切换过滤，数据一次载荷）
-  const plans = live
-    .filter((r): r is PlanRecord => r.kind === "plan" && (r.scope === "deadline" || planScopeCoversToday(r, now, tzOffsetMinutes)))
-    .map((plan) => {
-      const habit = isHabitPlan(plan);
-      const todayCheckins = checkinsToday.filter((c) => c.planId === plan.planId);
-      const periodCount = habit ? habitPeriodCount(plan, live, now, tzOffsetMinutes) : undefined;
-      const quotaMet = habit && (periodCount ?? 0) >= (plan.timesPerPeriod ?? 1);
-      const doneToday = habit ? quotaMet : plan.scope === "deadline" ? doneEver.has(plan.planId) : todayCheckins.length > 0;
-      const last = todayCheckins.sort((a, b) => b.at - a.at)[0];
-      const state = habit ? (quotaMet ? "done" : (periodCount ?? 0) > 0 ? "doing" : "todo") : stateOf(plan, doneToday);
-      const lastDone = lastDoneAt.get(plan.planId);
-      // "今天完成"的确定性口径：习惯=今天有贡献卡；周期型=state done（即今日有卡）；deadline 型=最新完成打卡落在今天
-      const doneTodayFlag = habit ? todayCheckins.length > 0 : plan.scope === "deadline" ? lastDone !== undefined && dayKey(lastDone, tzOffsetMinutes) === todayK : doneToday;
-      return {
-        planId: plan.planId,
-        title: plan.title,
-        scope: plan.scope,
-        ...(plan.due !== undefined ? { due: plan.due } : {}),
-        done: doneToday,
-        ...(last !== undefined ? { checkinTs: last.at } : {}),
-        state,
-        ...(habit ? { timesPerPeriod: plan.timesPerPeriod, periodCount } : {}),
-        // 撤销口径（评审 2026-09-29 簇 A）：done 项都给可作废的打卡 seq——deadline 型=全部存活 done 打卡（doneEver），
-        // 周期型=今日存活 done 打卡（撤销只退今天，不动历史）；追加 done:false 对两者都无效（CONTEXT.md 语义）
-        ...(state === "done"
-          ? {
-              doneSeqs:
-                plan.scope === "deadline"
-                  ? (doneSeqsByPlan.get(plan.planId) ?? [])
-                  : checkinsToday.filter((c) => c.planId === plan.planId).map((c) => c.seq),
-            }
-          : {}),
-        // 撤历史卡凭据：最近 10 条存活 done 打卡倒序（含非今日；at 相同按后打的在前）
-        ...((checkinsByPlan.get(plan.planId) ?? []).length > 0
-          ? {
-              checkins: [...(checkinsByPlan.get(plan.planId) ?? [])]
-                .sort((a, b) => b.at - a.at || b.seq - a.seq)
-                .slice(0, 10),
-            }
-          : {}),
-        seq: plan.seq,
-        ...(state === "done" ? { doneAt: lastDone } : {}),
-        doneToday: doneTodayFlag,
-        ...(plan.details !== undefined
-          ? options?.includePlanDetails === true
-            ? { hasDetails: true, details: plan.details } // HTTP 面：前端展开直接用，不用再拉
-            : { hasDetails: true } // 模型面：只标记，全文走 query_ledger what=plan 单查
-          : {}),
-      };
-    })
-    // 已完成存档的 30 天窗口（评审 2026-09-29：载荷/模型上下文无界增长）——「已完成」视图本就按 30 天过滤，
-    // 折叠层同口径截断后 UI 无感、agent 面（query_ledger what=today）不再全量灌历史
-    .filter((p) => p.state !== "done" || (p.doneAt ?? 0) >= now - 30 * 86400000)
-    .sort((a, b) => STATE_RANK[a.state] - STATE_RANK[b.state] || a.planId.localeCompare(b.planId));
+  const checkinsByPlan = new Map<string, CheckinRecord[]>();
+  const todayCheckinsByPlan = new Map<string, CheckinRecord[]>();
 
-  const totals = new Map<string, { total: number; count: number }>();
-  for (const flow of live) {
-    if (flow.kind !== "event" || !isToday(flow.time)) continue;
-    const entry = totals.get(flow.category) ?? { total: 0, count: 0 };
-    entry.total += flow.value ?? 0;
-    entry.count += 1;
-    totals.set(flow.category, entry);
+  for (const r of records) {
+    if (r.kind === "void" || voidedSeqs.has(r.seq)) continue;
+    if (r.kind === "event") {
+      const k = dayKey(r.time, tzOffsetMinutes);
+      daysWithFlow.add(k);
+      if (k === todayK) {
+        flows.push({
+          seq: r.seq,
+          time: r.time,
+          category: r.category,
+          ...(r.note !== undefined ? { note: r.note } : {}),
+          ...(r.value !== undefined ? { value: r.value } : {}),
+          ...(r.unit !== undefined ? { unit: r.unit } : {}),
+        });
+        const entry = totals.get(r.category) ?? { total: 0, count: 0 };
+        entry.total += r.value ?? 0;
+        entry.count += 1;
+        totals.set(r.category, entry);
+      }
+    } else if (r.kind === "plan") {
+      activePlans.push(r);
+    } else if (r.kind === "checkin" && r.done) {
+      doneEver.add(r.planId);
+      const seqs = doneSeqsByPlan.get(r.planId);
+      if (seqs) seqs.push(r.seq);
+      else doneSeqsByPlan.set(r.planId, [r.seq]);
+      const list = checkinsByPlan.get(r.planId);
+      if (list) list.push(r);
+      else checkinsByPlan.set(r.planId, [r]);
+      if (dayKey(r.at, tzOffsetMinutes) === todayK) {
+        const tlist = todayCheckinsByPlan.get(r.planId);
+        if (tlist) tlist.push(r);
+        else todayCheckinsByPlan.set(r.planId, [r]);
+      }
+      const prevLast = lastDoneAt.get(r.planId) ?? 0;
+      if (r.at > prevLast) lastDoneAt.set(r.planId, r.at);
+    }
   }
+
+  flows.sort((a, b) => a.time - b.time || a.seq - b.seq);
+
+  const overdueTop: TopItem[] = [];
+  const dueTodayTop: TopItem[] = [];
+  const todayTop: TopItem[] = [];
+  const plans: TodayPlanView[] = [];
+  const topItemFor = (plan: PlanRecord, kind: TopItem["kind"], progress?: string): TopItem => ({
+    kind,
+    title: plan.title,
+    planId: plan.planId,
+    ...(plan.due !== undefined ? { due: plan.due } : {}),
+    ...(plan.details !== undefined ? { hasDetails: true } : {}),
+    ...(progress !== undefined ? { progress } : {}),
+  });
+
+  for (const plan of activePlans) {
+    const habit = isHabitPlan(plan);
+    const allCheckins = checkinsByPlan.get(plan.planId) ?? [];
+    const todayCheckins = todayCheckinsByPlan.get(plan.planId) ?? [];
+    const weekdayOk = planMatchesTodayWeekday(plan, now, tzOffsetMinutes);
+
+    let periodCount: number | undefined;
+    if (habit) {
+      if (plan.scope === "day") {
+        periodCount = todayCheckins.length;
+      } else {
+        const days = new Set<number>();
+        for (const c of allCheckins) {
+          if (inCurrentPeriod(plan.scope, c.at, now, tzOffsetMinutes)) days.add(dayKey(c.at, tzOffsetMinutes));
+        }
+        periodCount = days.size;
+      }
+    }
+
+    // 同步单遍计算 Top3（不再二次扫全账本）
+    if (plan.scope === "deadline") {
+      if (!doneEver.has(plan.planId) && plan.due !== undefined) {
+        if (plan.due < todayStr) overdueTop.push(topItemFor(plan, "overdue"));
+        else if (plan.due === todayStr && todayCheckins.length === 0) dueTodayTop.push(topItemFor(plan, "dueToday"));
+      }
+    } else if (habit) {
+      if (weekdayOk && (periodCount ?? 0) < (plan.timesPerPeriod ?? 1)) {
+        todayTop.push(topItemFor(plan, "today", `${periodCount ?? 0}/${plan.timesPerPeriod}`));
+      }
+    } else if (planScopeCoversToday(plan, now, tzOffsetMinutes) && todayCheckins.length === 0) {
+      todayTop.push(topItemFor(plan, "today"));
+    }
+
+    // 刻意口径（2026-12-25 Phase 2 评审采纳）：habit 计划在非执行日仍保留在 todayView.plans（便于查周进度与补卡），
+    // 仅由上方 weekdayOk 控制是否进入「今日必做」top3
+    if (plan.scope !== "deadline" && !habit && !planScopeCoversToday(plan, now, tzOffsetMinutes)) continue;
+
+    const quotaMet = habit && (periodCount ?? 0) >= (plan.timesPerPeriod ?? 1);
+    const doneToday = habit ? quotaMet : plan.scope === "deadline" ? doneEver.has(plan.planId) : todayCheckins.length > 0;
+    const last = todayCheckins.length > 0 ? [...todayCheckins].sort((a, b) => b.at - a.at)[0] : undefined;
+    let state: PlanState;
+    if (habit) {
+      state = quotaMet ? "done" : (periodCount ?? 0) > 0 ? "doing" : "todo";
+    } else if (plan.scope === "deadline") {
+      if (doneEver.has(plan.planId)) state = "done";
+      else if (plan.due !== undefined && plan.due < todayStr) state = "overdue";
+      else if (plan.due === todayStr) state = "dueToday";
+      else state = "upcoming";
+    } else if (doneToday) {
+      state = "done";
+    } else {
+      const hasPriorInPeriod = allCheckins.some((c) => {
+        if (dayKey(c.at, tzOffsetMinutes) === todayK) return false;
+        if (plan.scope === "ndays") return planScopeCoversToday(plan, c.at, tzOffsetMinutes);
+        return inCurrentPeriod(plan.scope as "day" | "week" | "month" | "year", c.at, now, tzOffsetMinutes);
+      });
+      state = hasPriorInPeriod ? "doing" : "todo";
+    }
+    const lastDone = lastDoneAt.get(plan.planId);
+    if (state === "done" && (lastDone ?? 0) < now - 30 * DAY_MS) continue;
+    const doneTodayFlag = habit
+      ? todayCheckins.length > 0
+      : plan.scope === "deadline"
+        ? lastDone !== undefined && dayKey(lastDone, tzOffsetMinutes) === todayK
+        : doneToday;
+
+    plans.push({
+      planId: plan.planId,
+      title: plan.title,
+      scope: plan.scope,
+      ...(plan.due !== undefined ? { due: plan.due } : {}),
+      done: doneToday,
+      ...(last !== undefined ? { checkinTs: last.at } : {}),
+      state,
+      ...(habit ? { timesPerPeriod: plan.timesPerPeriod, periodCount } : {}),
+      ...(state === "done"
+        ? {
+            doneSeqs:
+              plan.scope === "deadline"
+                ? (doneSeqsByPlan.get(plan.planId) ?? [])
+                : todayCheckins.map((c) => c.seq),
+          }
+        : {}),
+      ...(allCheckins.length > 0
+        ? {
+            checkins: [...allCheckins]
+              .sort((a, b) => b.at - a.at || b.seq - a.seq)
+              .slice(0, 10)
+              .map((c) => ({ seq: c.seq, at: c.at })),
+          }
+        : {}),
+      seq: plan.seq,
+      ...(state === "done" ? { doneAt: lastDone } : {}),
+      doneToday: doneTodayFlag,
+      ...(plan.details !== undefined
+        ? options?.includePlanDetails === true
+          ? { hasDetails: true, details: plan.details }
+          : { hasDetails: true }
+        : {}),
+      ...(plan.weekdays !== undefined && plan.weekdays.length > 0 ? { weekdays: plan.weekdays } : {}),
+    });
+  }
+
+  plans.sort((a, b) => STATE_RANK[a.state] - STATE_RANK[b.state] || a.planId.localeCompare(b.planId));
+
   const totalByCategory = [...totals.entries()]
     .map(([category, { total, count }]) => ({ category, total, count }))
     .sort((a, b) => b.total - a.total || (a.category < b.category ? -1 : 1));
 
-  // streak：连续有流水的自然日数；今天还没记则从昨天起算（streak 活到明天），昨天也没有即断
-  const daysWithFlow = new Set<number>();
-  for (const r of live) {
-    if (r.kind === "event") daysWithFlow.add(dayKey(r.time, tzOffsetMinutes));
-  }
   let streakDays = 0;
   let cursor = daysWithFlow.has(todayK) ? todayK : todayK - 1;
   while (daysWithFlow.has(cursor)) {
@@ -291,10 +363,14 @@ export function todayView(records: LedgerRecord[], now: number, tzOffsetMinutes 
     cursor -= 1;
   }
 
-  // Top3（确定性，0 模型；2026-09-30 目标层级下线——goalCard/goalView 整体移除，只剩计划终端）
-  const topItems = top3(records, now, tzOffsetMinutes);
-
-  return { date: dateString(localParts(now, tzOffsetMinutes)), flows, plans, totalByCategory, streakDays, top3: topItems };
+  return {
+    date: todayStr,
+    flows,
+    plans,
+    totalByCategory,
+    streakDays,
+    top3: [...overdueTop, ...dueTodayTop, ...todayTop].slice(0, 3),
+  };
 }
 
 // ── 计划/打卡折叠共用（2026-09-30 目标层级下线：goal 树折叠整体移除，历史 goal 行在投影层不可见） ──
@@ -358,8 +434,9 @@ export function top3(records: LedgerRecord[], now: number, tzOffsetMinutes: numb
       else if (r.due === todayStr && !doneToday.has(r.planId)) dueToday.push(itemFor(r, "dueToday"));
       continue;
     }
-    // 习惯计划：本期配额未达 → 进"今天"桶并带进度；已达 → 不进（2026-09-30 习惯化）
+    // 习惯计划：本期配额未达且满足星期约束 → 进"今天"桶并带进度；已达或非今日星期 → 不进
     if (isHabitPlan(r)) {
+      if (!planMatchesTodayWeekday(r, now, tzOffsetMinutes)) continue;
       const count = habitPeriodCount(r, live, now, tzOffsetMinutes);
       if (count < (r.timesPerPeriod ?? 1)) todayItems.push({ ...itemFor(r, "today"), progress: `${count}/${r.timesPerPeriod}` });
       continue;

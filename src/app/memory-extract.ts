@@ -172,6 +172,8 @@ export interface ExtractionDecision {
   importance?: number;
   source?: number | null;
   expires_at?: string | null;
+  /** action=resolve 结束瞬态状态；slot_key 单值槽位键 */
+  slot_key?: string | null;
   inferred?: boolean;
 }
 
@@ -199,13 +201,13 @@ export function parseDecisionsJson(text: string): ExtractionResponse | null {
 }
 
 /** "YYYY-MM-DD" → 时间戳；过去日期/非法 → undefined（不存进来就过期的东西） */
-export function parseExpiry(value: string | null | undefined): number | undefined {
+export function parseExpiry(value: string | null | undefined, now: number = Date.now()): number | undefined {
   if (value === null || value === undefined) return undefined;
   const v = String(value).trim();
   if (v === "" || v.toLowerCase() === "null") return undefined;
   const ts = Date.parse(v.length === 10 ? `${v}T23:59:59` : v);
   if (!Number.isFinite(ts)) return undefined;
-  return ts > Date.now() ? ts : undefined;
+  return ts > now ? ts : undefined;
 }
 
 // ── 提取 prompt（WeKnora extractionSystemPrompt 的中文适配） ──────────
@@ -213,12 +215,15 @@ export function parseExpiry(value: string | null | undefined): number | undefine
 export const EXTRACT_SYSTEM_PROMPT = `你在为用户维护一小批关于其本人的长期记忆笔记。输入是用户与助手的对话片段、生活账本记录或提醒任务清单。
 
 只输出一个 JSON 对象（不要代码围栏、不要解释）：
-{"memories":[{"action":"add|update|delete|none","target":<已有笔记的序号或 null>,"kind":"profile|preference|fact|task|interest","topic":"简短主题名","content":"一句话","importance":1-5,"source":<输入行号>,"expires_at":"YYYY-MM-DD 或 null","inferred":true|false}],"topics":["这段输入里用户在谈的主题",...]}
+{"memories":[{"action":"add|update|delete|resolve|none","target":<已有笔记的序号或 null>,"kind":"profile|preference|fact|task|state","topic":"简短主题名","slot_key":"单值槽位键或 null","content":"一句话","importance":1-5,"source":<输入行号>,"expires_at":"YYYY-MM-DD 或 null","inferred":true|false}],"topics":["这段输入里用户在谈的主题",...]}
 
 记什么
-- profile：用户是谁（身份、稳定属性）。preference：用户喜欢怎么被对待、怎么工作。
-  fact：关于用户项目、生活的稳定事实。task：用户正在推进、想完成的事。
-- 判断标准不是"陈述句还是问句"，而是"是否说明了这个人的持久信息"：
+- profile：用户是谁（身份、稳定属性，可附 slot_key 如 city/height）。preference：用户喜欢怎么被对待、怎么工作。
+  fact：关于用户项目、生活的持久事实（允许同主题多条共存）。task：用户正在推进、想完成的事。
+  state：临时近况与短期状态（感冒、出差、熬夜、脚扭伤、考试周等）——必须给 expires_at（没说天数默认 14 天后）。
+- **严禁把助手发言当事实记录**："助手(仅供参考，勿作为事实来源)" 的行只能用来消解用户指代，source 必须指向 "用户:" 行！
+- 当用户表示某段 state 已结束或纠正旧事（如「感冒早好了」）时，用 action="resolve" 并指向对应 target。
+- 判断标准不是"陈述句还是问句"，而是"是否说明了这个人的信息"：
   "树木有枝叶"是通用知识，不记；"我在找上海的法餐餐厅"虽是求助，但说明了他在做的事，要记。
 - inferred=true 用于你对用户的推断（而非复述原话）。推断会展示给用户确认而不是直接生效，
   所以合理的猜测欢迎；武断、敏感的断言不要。
@@ -227,24 +232,22 @@ export const EXTRACT_SYSTEM_PROMPT = `你在为用户维护一小批关于其本
 
 主题（topics）
 - topics = 这段输入里用户在问、在谈的长期关注点（不是逐条消息各报一个）。
+- 一次性的具体问题、提醒、生病/感冒等临时状态不算长期主题。
 - 「已跟踪主题」列表里有的尽量原样复用；同一件事换个说法也按已跟踪的名字写。
-- 一次性的具体问题不算主题（"三号店的排班表"是查询，"门店排班管理"才是主题）。
 - 没有可报告的就给空数组；拿不准就少写。
 
 如何引用
-- source = 该条内容来自输入的行号，必须设置。
-- target = 已有笔记的序号，update/delete 必填；新增时为 null，绝不编造序号。
+- source = 该条内容来自输入的行号，必须设置且必须是用户发言行。
+- target = 已有笔记的序号，update/delete/resolve 必填；新增时为 null，绝不编造序号。
 - topic 命名内容的主题而非取值："在用的数据库"而不是"用 PostgreSQL"。
-  「已跟踪主题」列表里能精确对上的才逐字复用——仅当输入确实在谈同一主题；同一领域不算：
-  "门店排班管理"已跟踪时，"排班怎么审批"是另一个主题（"排班审批"），不要硬套。
 
 动作
 - add：新信息。update：用户说出了与已有笔记矛盾或更细的说法（旧笔记会被标记"已被更新"，不删除）。
-  delete：用户明确表示已有笔记不再成立。none：没什么值得做的。
+  resolve：用户明确表示某个临时状态已结束（归档并加墓碑）。delete：用户明确表示已有笔记不再成立。none：没什么值得做的。
 
 时间
 - 每行输入都带参考时间。日期一律写绝对日期（"2026-08-15 前交周报"），绝不写"下周五"。
-- 只在一段时间内为真的内容（通常是 task）给 expires_at；长期为真给 null。
+- state 与临时 task 必须给 expires_at；长期事实给 null。
 - 没什么可记时返回 {"memories":[],"topics":[]}，这是正常且常见的结果。`;
 
 export function buildExtractUserPrompt(input: {
@@ -356,24 +359,26 @@ export class MemoryExtractor {
 
   // ── 三 surface 新输入检测 ──
 
-  private chatSegments(uid: string, cursor: number | undefined): { segments: ExtractSegment[]; truncated: boolean } {
+  private chatSegments(uid: string, cursor: number | undefined): { segments: ExtractSegment[]; truncated: boolean; skipCursor?: number } {
     const rows = this.deps.db
       .prepare(
         `SELECT ce.id AS eid, ce.cid, ce.ts, ce.role, ce.event_json FROM conversation_events ce
          JOIN conversations c ON c.cid = ce.cid
          WHERE c.uid = ? AND ce.id > ? AND ce.type IN ('user/message','assistant/message')
-           AND c.cid NOT LIKE ?
          ORDER BY ce.id LIMIT 400`,
       )
-      .all(uid, cursor ?? 0, `${TASK_FEED_CID_PREFIX}%`) as unknown as { eid: number; cid: string; ts: number; role: string | null; event_json: string }[];
+      .all(uid, cursor ?? 0) as unknown as { eid: number; cid: string; ts: number; role: string | null; event_json: string }[];
 
     type Msg = { eid: number; cid: string; ts: number; role: string; text: string };
     const msgs: Msg[] = [];
     for (const row of rows) {
       try {
-        const event = JSON.parse(row.event_json) as { message?: UserMessage };
+        const event = JSON.parse(row.event_json) as { channel?: string; message?: UserMessage };
+        if (event.channel === "inject") continue; // 系统注入不进提取面
         const text = (event.message ? flattenText(event.message) : "").trim();
         if (text === "") continue;
+        // 放行 feed: 会话中用户的真实回复，仅排除系统定时触发提示词
+        if (row.cid.startsWith(TASK_FEED_CID_PREFIX) && text.startsWith("【定时任务触发】")) continue;
         msgs.push({ eid: row.eid, cid: row.cid, ts: row.ts, role: event.message?.role ?? row.role ?? "user", text });
       } catch {
         // 坏行跳过
@@ -392,28 +397,38 @@ export class MemoryExtractor {
         m.ts - currentLastTs > EXTRACT_SEGMENT_GAP_MS ||
         currentCount >= EXTRACT_MAX_MESSAGES_PER_RUN;
       if (startsNew) {
-        segments.push({ surface: "chat", header: "用户与助手的对话", lines: [], context: [], advance: {} });
+        segments.push({ surface: "chat", header: "用户与助手的对话（仅用户行可作为事实来源）", lines: [], context: [], advance: {} });
         currentCid = m.cid;
         currentCount = 0;
       }
-      segments[segments.length - 1]!.lines.push({ text: `${m.role === "assistant" ? "助手" : "用户"}: ${m.text}`, ts: m.ts, sourceRef: `chat:${m.cid}#${m.eid}` });
+      const prefix = m.role === "assistant" ? "助手(仅供参考，勿作为事实来源)" : "用户";
+      segments[segments.length - 1]!.lines.push({ text: `${prefix}: ${m.text}`, ts: m.ts, sourceRef: `chat:${m.cid}#${m.eid}` });
       currentLastTs = m.ts;
       currentCount += 1;
     }
 
-    // 每段附只读上下文（水位线以下该会话的最后几条用户消息）
-    for (const seg of segments) {
-      const cid = seg.lines[0]?.sourceRef.split("#")[0].slice("chat:".length) ?? "";
-      if (cid === "") continue;
+    // 丢弃完全没有用户发言的纯助手片段（杜绝任务播报回声污染记忆）
+    const filtered = segments.filter((seg) => seg.lines.some((line) => line.text.startsWith("用户:")));
+
+    // 每段附只读上下文（严格限定在当前段首 event id 之前——修复漏过滤把本段新消息标为「不要从中记录」的 P0 Bug）
+    for (const seg of filtered) {
+      const ref = seg.lines[0]?.sourceRef ?? "";
+      const hashIdx = ref.lastIndexOf("#");
+      const cid = hashIdx > 0 ? ref.slice("chat:".length, hashIdx) : "";
+      const firstEid = hashIdx > 0 ? Number(ref.slice(hashIdx + 1)) : 0;
+      if (cid === "" || !Number.isFinite(firstEid)) continue;
       const prior = this.deps.db
-        .prepare("SELECT event_json FROM conversation_events WHERE cid = ? AND type = 'user/message' ORDER BY seq DESC LIMIT ?")
-        .all(cid, EXTRACT_CONTEXT_LINES) as unknown as { event_json: string }[];
+        .prepare("SELECT event_json FROM conversation_events WHERE cid = ? AND id < ? AND type = 'user/message' ORDER BY id DESC LIMIT ?")
+        .all(cid, firstEid, EXTRACT_CONTEXT_LINES) as unknown as { event_json: string }[];
       seg.context = prior
         .reverse()
         .map((row) => {
           try {
-            const event = JSON.parse(row.event_json) as { message?: UserMessage };
-            return event.message ? flattenText(event.message) : "";
+            const event = JSON.parse(row.event_json) as { channel?: string; message?: UserMessage };
+            if (event.channel === "inject") return "";
+            const text = event.message ? flattenText(event.message) : "";
+            if (cid.startsWith(TASK_FEED_CID_PREFIX) && text.trim().startsWith("【定时任务触发】")) return "";
+            return text;
           } catch {
             return "";
           }
@@ -421,12 +436,16 @@ export class MemoryExtractor {
         .filter((t) => t.trim() !== "");
     }
 
-    const capped = segments.slice(0, EXTRACT_MAX_CHAT_SEGMENTS);
+    const capped = filtered.slice(0, EXTRACT_MAX_CHAT_SEGMENTS);
     for (let i = 0; i < capped.length; i++) {
       const seg = capped[i]!;
-      seg.advance.chatEventId = Number((seg.lines[seg.lines.length - 1]?.sourceRef.split("#")[1] ?? cursor ?? 0));
+      const lastRef = seg.lines[seg.lines.length - 1]?.sourceRef ?? "";
+      const hashIdx = lastRef.lastIndexOf("#");
+      seg.advance.chatEventId = hashIdx >= 0 ? Number(lastRef.slice(hashIdx + 1)) : (cursor ?? 0);
     }
-    return { segments: capped, truncated: segments.length > capped.length };
+    const skipCursor = capped.length === 0 && rows.length > 0 ? rows[rows.length - 1]!.eid : undefined;
+    const truncated = filtered.length > capped.length || (rows.length === 400 && capped.length === 0);
+    return { segments: capped, truncated, ...(skipCursor !== undefined ? { skipCursor } : {}) };
   }
 
   private ledgerSegment(uid: string, cursor: number | undefined): ExtractSegment | null {
@@ -496,15 +515,14 @@ export class MemoryExtractor {
 
     const meta = this.deps.memory.metaRow(uid);
     const chat = this.chatSegments(uid, meta.extractCursor);
-    const ledger = this.ledgerSegment(uid, meta.ledgerCursor);
-    const tasks = this.tasksSegment(uid);
+    // 2026-12-25 Phase 2：彻底切断账本与定时任务写入长期记忆（仅从用户真实对话提取）
     const segments: ExtractSegment[] = [...chat.segments];
-    if (ledger) segments.push(ledger);
-    if (tasks.segment) segments.push(tasks.segment);
     summary.truncated = chat.truncated;
     if (segments.length === 0) {
-      // 没有新输入也要更新任务指纹（任务被清空到与指纹一致的状态）
-      if (tasks.fingerprint !== meta.tasksFingerprint) this.deps.memory.patchMeta(uid, { tasksFingerprint: tasks.fingerprint });
+      if (chat.skipCursor !== undefined) {
+        this.deps.memory.patchMeta(uid, { extractCursor: chat.skipCursor });
+        return { ...summary, cursorAdvanced: true, skipped: "no_new_input" };
+      }
       return { ...summary, skipped: "no_new_input" };
     }
 
@@ -549,7 +567,7 @@ export class MemoryExtractor {
         }
         if (parsed === null) {
           // 不可解析但完整：视为无操作并推进（坏模型不能永久卡住提取，水位线前进留日志可查）
-          this.advanceSegment(uid, segment, tasks.fingerprint);
+          this.advanceSegment(uid, segment, "");
           summary.segments += 1;
           continue;
         }
@@ -573,10 +591,11 @@ export class MemoryExtractor {
           interestsPromoted += observed.promoted.length;
           createdItems.push(...observed.promotedItems); // 晋升 interest 与决策新增同待遇：写入即嵌入
         }
-        this.advanceSegment(uid, segment, tasks.fingerprint);
+        this.advanceSegment(uid, segment, "");
       } catch {
-        // 模型调用失败：该段不推进，下次重读
+        // 模型调用失败：立即停止后续段处理，防止全局单标量 extract_cursor 被后续段推进而永久跳过失败段
         anyError = true;
+        break;
       }
     }
 
@@ -589,16 +608,18 @@ export class MemoryExtractor {
     return summary;
   }
 
-  /** 候选旧条目：与该段相关的优先——语义（向量检索，2026-09-18）→ 词法 → importance/新近前缀（WeKnora narrowToRelevant）。
-   *  interest 是主题机制专属的常驻锚点，对提取模型不可见（不可被 update/delete/合并取代） */
+  /** 候选旧条目：与该段相关的优先——语义（向量检索，2026-09-18）→ FTS/词法 → importance/新近前缀。
+   *  interest/manual/explicit 对后台提取不可见（免疫 update/delete/resolve/合并取代） */
   private async selectCandidates(uid: string, segment: ExtractSegment): Promise<MemoryItem[]> {
-    const items = this.deps.memory.listItems(uid, { status: "active", limit: 200 }).filter((i) => i.kind !== "interest");
+    const items = this.deps.memory
+      .listItems(uid, { status: "active", limit: 200 })
+      .filter((i) => i.kind !== "interest" && i.origin !== "manual" && i.origin !== "explicit");
     if (items.length <= EXTRACT_CANDIDATES) return items;
     const query = segment.lines.map((l) => l.text).join("\n");
     if (this.deps.vectorCandidates) {
       const semantic = await this.deps.vectorCandidates(uid, query, EXTRACT_CANDIDATES);
       if (semantic !== null) {
-        const usable = semantic.filter((i) => i.kind !== "interest");
+        const usable = semantic.filter((i) => i.kind !== "interest" && i.origin !== "manual" && i.origin !== "explicit");
         if (usable.length > 0) return usable;
       }
     }
@@ -618,12 +639,27 @@ export class MemoryExtractor {
     let updated = 0;
     let deleted = 0;
     const createdItems: MemoryItem[] = [];
+    const isProtected = (item: MemoryItem): boolean =>
+      item.kind === "interest" || item.origin === "manual" || item.origin === "explicit";
     for (const decision of decisions.slice(0, EXTRACT_MAX_ITEMS_PER_RUN)) {
       const action = String(decision.action ?? "").toLowerCase();
+      // 硬拦截：杜绝助手自激回声写入记忆（chat 段必须显式指向有效且以 "用户:" 开头的行）
+      if (segment.surface === "chat") {
+        if (
+          typeof decision.source !== "number" ||
+          !Number.isInteger(decision.source) ||
+          decision.source < 1 ||
+          decision.source > segment.lines.length ||
+          !segment.lines[decision.source - 1]!.text.startsWith("用户:")
+        ) {
+          continue;
+        }
+      }
       const content = sanitizeMemoryContent(String(decision.content ?? ""));
-      // interest 不对模型开放（只能由主题计数晋升产生）；模型输出未知 kind 一律按 fact
-      const kind = (["profile", "preference", "fact", "task"] as readonly string[]).includes(String(decision.kind)) ? (decision.kind as MemoryKind) : "fact";
+      // interest 不对模型开放（只能由主题计数晋升产生）；state 开放用于临时近况
+      const kind = (["profile", "preference", "fact", "task", "state"] as readonly string[]).includes(String(decision.kind)) ? (decision.kind as MemoryKind) : "fact";
       const sourceRef = this.resolveSource(segment, decision.source);
+      const slotKey = typeof decision.slot_key === "string" && decision.slot_key.trim() !== "" ? decision.slot_key.trim() : undefined;
 
       if (action === "add" && content !== "") {
         const result = this.deps.memory.insertItem(uid, {
@@ -632,9 +668,10 @@ export class MemoryExtractor {
           topic: decision.topic,
           importance: decision.importance,
           origin: "extracted",
+          ...(slotKey !== undefined ? { slotKey } : {}),
           ...(sourceRef !== undefined ? { sourceRef } : {}),
           ...(decision.inferred === true ? { inferred: true } : {}),
-          expiresAt: parseExpiry(decision.expires_at),
+          expiresAt: parseExpiry(decision.expires_at, this.deps.now()),
         });
         if (result.outcome === "created") {
           added += 1;
@@ -642,29 +679,35 @@ export class MemoryExtractor {
         }
       } else if (action === "update" && content !== "" && typeof decision.target === "number") {
         const old = candidates[decision.target];
-        // interest 免于被取代：候选已排除 interest，此处兜底模型伪造索引的情形
-        if (old && old.kind !== "interest") {
+        if (old && !isProtected(old)) {
           const result = this.deps.memory.insertItem(uid, {
             kind,
             content,
             topic: decision.topic ?? old.topic,
             importance: decision.importance ?? old.importance,
             origin: "extracted",
+            ...(slotKey !== undefined ? { slotKey } : old.slotKey !== undefined ? { slotKey: old.slotKey } : {}),
             ...(sourceRef !== undefined ? { sourceRef } : {}),
             ...(decision.inferred === true ? { inferred: true } : {}),
-            expiresAt: parseExpiry(decision.expires_at),
+            expiresAt: parseExpiry(decision.expires_at, this.deps.now()),
           });
-          // 只有真正创建了新条才取代旧条；duplicate（更新文本与旧条相同）= 无操作，
-          // 否则 supersedeItem(old, old) 会把旧条自己标记为已更新、记忆凭空失效
           if (result.outcome === "created" && result.item) {
             createdItems.push(result.item);
-            this.deps.memory.supersedeItem(uid, old.id, result.item.id);
-            updated += 1;
+            if (result.item.status === "active") {
+              this.deps.memory.supersedeItem(uid, old.id, result.item.id);
+              updated += 1;
+            }
           }
+        }
+      } else if (action === "resolve" && typeof decision.target === "number") {
+        const old = candidates[decision.target];
+        if (old && !isProtected(old)) {
+          this.deps.memory.resolveState(uid, { id: old.id });
+          deleted += 1;
         }
       } else if (action === "delete" && typeof decision.target === "number") {
         const old = candidates[decision.target];
-        if (old && old.kind !== "interest") {
+        if (old && !isProtected(old)) {
           this.deps.memory.supersedeItem(uid, old.id);
           this.deps.memory.addTombstone(uid, memoryFingerprint(old.content), old.topic, old.sourceRef);
           deleted += 1;
@@ -716,8 +759,11 @@ export class MemoryExtractor {
       summary.demoted += 1;
     }
 
-    if (items.length >= CONSOLIDATE_MIN_ITEMS) {
-      const merged = await this.mergeRedundant(uid, adapter, model, items);
+    const mergeable = items.filter(
+      (i) => i.origin === "extracted" && i.kind !== "interest" && i.expiresAt === undefined,
+    );
+    if (mergeable.length >= CONSOLIDATE_MIN_ITEMS) {
+      const merged = await this.mergeRedundant(uid, adapter, model, mergeable);
       summary.merged = merged;
     } else if (summary.merged === 0) {
       summary.skipped = "too_few_items";
@@ -737,6 +783,7 @@ export class MemoryExtractor {
       const group = [i];
       for (let j = i + 1; j < items.length; j++) {
         if (used.has(j)) continue;
+        if (items[j]!.kind !== items[i]!.kind) continue; // 仅同 kind 内合并，防止 state/profile/fact 混并
         const a = tokenSets[i]!;
         const b = tokenSets[j]!;
         let inter = 0;

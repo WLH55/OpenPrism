@@ -48,7 +48,7 @@ describe("schema 校验器", () => {
     expect(validateAgainstJsonSchema({ name: "a", count: 3.5 }, schema)).toMatch(/integer/);
     expect(validateAgainstJsonSchema("str", schema)).toMatch(/\$: expected object/);
     expect(validateAgainstJsonSchema("a", { type: "string", enum: ["a", "b"] })).toBeNull();
-    expect(validateAgainstJsonSchema("c", { type: "string", enum: ["a", "b"] })).toMatch(/enum/);
+    expect(validateAgainstJsonSchema("c", { type: "string", enum: ["a", "b"] })).toContain('one of ["a", "b"]');
   });
 });
 

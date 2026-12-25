@@ -17,6 +17,7 @@ async function freshTools() {
   const tools = createLedgerTools({
     ledger,
     now: () => NOW,
+    tzOffsetMinutes: () => -new Date(NOW).getTimezoneOffset(),
     actor: () => ({ conversationId: "c-1", agentName: "测试助手" }),
   });
   return { ledger, tools, by: (name: string) => tools.find((t) => t.name === name)! };

@@ -19,6 +19,10 @@ export interface LlmRequest {
   contextWindow?: number;
   /** 思考开关（GLM/DeepSeek 系的 thinking 参数；adapter 按端点方言映射，不认识的协议忽略）。不参与指纹 */
   thinking?: boolean;
+  /** 工具选择约束（如摘要请求传 "none"，防止模型在压缩时误调工具导致空文本失败）。不参与指纹 */
+  toolChoice?: "auto" | "none";
+  /** OpenAI 兼容显式前缀缓存亲和键（仅 OpenAI 官方端点透传）。不参与指纹 */
+  promptCacheKey?: string;
 }
 
 export interface LlmResponse {
@@ -43,7 +47,7 @@ export interface LlmCallOptions {
   signal?: AbortSignal;
   /** 流式文本增量：只走活体事件流，不落日志（设计 §9） */
   onTextDelta?(delta: string): void;
-  /** 思维链增量（reasoning 模型）：同 text-delta，只展示不回传 */
+  /** 思维链增量（reasoning 模型）：不落单独增量事件；全文随 assistant 消息留存，同 Turn 工具循环按厂商协议回传 */
   onReasoningDelta?(delta: string): void;
 }
 

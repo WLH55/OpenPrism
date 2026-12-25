@@ -55,11 +55,11 @@ describe("不变量：请求可从日志重建", () => {
       const rebuilt = deriveMessages(log.readAll().slice(0, logLength));
       expect(messages).toEqual(rebuilt); // 每条发出的请求都能从日志重建（context 字段在投影内合并，同样可重建）
     }
-    // 回合上下文注入（2026-10-14）：最终请求 wire 中至多一个注入块，且是最新回合的
+    // 回合上下文不可变注入（2026-12-25 Phase 3）：每个回合保留自身 context 以保 KV cache 前缀稳定
     const finalWire = JSON.stringify(captured.at(-1)!.messages);
-    expect(finalWire.match(/〔系统上下文〕/g)).toHaveLength(1);
+    expect(finalWire.match(/〔系统上下文〕/g)).toHaveLength(2);
+    expect(finalWire).toContain("回合上下文甲");
     expect(finalWire).toContain("回合上下文乙");
-    expect(finalWire).not.toContain("回合上下文甲"); // 上一回合注入已剥离（历史不膨胀）
     // 会话确实覆盖了各事件类型
     const types = new Set(log.readAll().map((event) => event.type));
     for (const expected of ["turn/start", "turn/end", "user/message", "assistant/message", "tool/call", "tool/result", "llm/retry", "request/header"]) {
@@ -105,7 +105,7 @@ function generateStream(seed: number, turnCount: number): SessionEvent[] {
         role: "user",
         content: [{ type: "text", text: `u${turn}-${u}-${"字".repeat(1 + Math.floor(random() * 200))}` }],
       };
-      // followup 概率携带回合上下文（2026-10-14）：检验「仅最新未遮蔽者并入 wire」
+      // followup 概率携带回合上下文（2026-12-25 Phase 3）：检验「每条未遮蔽者均保留自身 context 并入 wire」
       const context = channel === "followup" && random() < 0.6 ? `c${turn}-${u}` : undefined;
       pushMessage(state, message, { type: "user/message", channel, message, ...(context !== undefined ? { context } : {}) });
     }
@@ -242,22 +242,19 @@ describe("不变量：随机事件流投影", () => {
           if (block.type === "text") expect([...block.text].length).toBeLessThan(8193 + 100);
         }
       }
-      // 回合上下文（2026-10-14）：wire 至多一个注入块；有则必为最后一条未被遮蔽的 context 事件
+      // 回合上下文（2026-12-25 Phase 3）：每条未被遮蔽且带 context 的用户消息保留自身注入块（不可变前缀缓存）
       const label = "〔系统上下文〕";
       const mergedUsers = first.filter(
         (m) => m.role === "user" && m.content[0]?.type === "text" && m.content[0].text.startsWith(label),
       );
       const shadowRanges = events.filter((e) => e.type === "compaction/summary") as Extract<SessionEvent, { type: "compaction/summary" }>[];
       const inShadow = (seq: number) => shadowRanges.some((e) => seq >= e.shadowed[0] && seq <= e.shadowed[1]);
-      const lastVisibleCtx = [...events].reverse().find(
+      const visibleCtxs = events.filter(
         (e) => e.type === "user/message" && (e as { context?: string }).context !== undefined && !inShadow(e.seq),
-      ) as { context?: string } | undefined;
-      if (mergedUsers.length > 0) {
-        expect(mergedUsers).toHaveLength(1);
-        expect(lastVisibleCtx?.context).toBeDefined();
-        expect((mergedUsers[0]!.content[0] as { text: string }).text).toContain(lastVisibleCtx!.context!);
-      } else {
-        expect(lastVisibleCtx).toBeUndefined();
+      ) as { context?: string }[];
+      expect(mergedUsers).toHaveLength(visibleCtxs.length);
+      for (let i = 0; i < visibleCtxs.length; i++) {
+        expect((mergedUsers[i]!.content[0] as { text: string }).text).toContain(visibleCtxs[i]!.context!);
       }
     }
   });

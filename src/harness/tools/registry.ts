@@ -20,8 +20,10 @@ export interface ToolDefinition {
   output: {
     /** execute 返回值的契约 */
     schema: JsonSchema;
-    /** 把 canonical value 渲染为内容块（模型输入与 UI 呈现共用） */
+    /** 把 canonical value 渲染为模型可见内容块 */
     render(args: unknown, value: unknown): ContentBlock[];
+    /** 可选：前端工具回执气泡专用简洁摘要（不进模型投影，2026-12-25 Phase 2 解耦模型输出与 UI 展示） */
+    renderForUi?(args: unknown, value: unknown): string;
   };
   /** 返回 canonical JSON value */
   execute(args: unknown, ctx: ToolRunContext): Promise<unknown>;

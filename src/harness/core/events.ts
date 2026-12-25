@@ -9,7 +9,7 @@ export type AgentLiveEvent =
   | { type: "reasoning-delta"; text: string }
   | { type: "assistant"; message: AssistantMessage; usage?: Usage }
   | { type: "tool-call"; id: string; name: string; args: unknown }
-  | { type: "tool-result"; id: string; isError: boolean; content: ContentBlock[]; code?: string }
+  | { type: "tool-result"; id: string; isError: boolean; content: ContentBlock[]; code?: string; uiSummary?: string }
   | { type: "retry"; attempt: number; code: string; delayMs: number }
   | { type: "compaction"; ok: boolean; error?: string }
   | { type: "budget-exhausted"; steps: number }

@@ -5,16 +5,18 @@
 
 import type { Agent, ContentBlock, LlmAdapter, Message, PlatformEnv, SessionEvent, SessionLog, ToolDefinition, UserMessage } from "../harness/index";
 import { createAgent, flattenText, hasImageBlocks } from "../harness/index";
+import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Ledger } from "./ledger";
 import { AgentStore, type AgentBinding } from "./agents";
 import { createReadShadowTool } from "./shadow";
+import { todayView } from "./fold";
 import { createLedgerTools, type AppTool } from "./tools";
 import { composeAssistantPrompt, dateLine } from "./persona";
 import { createLoadSkillTool, createReadSkillFileTool, skillCatalogPrompt, type SkillMeta } from "./skills";
 import { createSkillExecTool } from "./skillexec";
 import type { DockerClient } from "./skilldocker";
-import { createSavePreferenceTool, createSearchMemoryTool, type MemoryVectorHit } from "./memory";
+import { createManageMemoryTool, createSavePreferenceTool, createSearchMemoryTool, type MemoryVectorHit } from "./memory";
 import { createTaskTools, TASK_FEED_CID_PREFIX } from "./tasks";
 import { createWidgetTools } from "./widgets";
 import type { McpRegistry } from "./mcp";
@@ -60,7 +62,11 @@ export const PERSONAL_SUMMARY_INSTRUCTION = `请把以上对话历史压缩为�
  * 回填不到（理论不可达：append/迁移同事务写 blobs）防御性换成占位文本，不把半截图发给模型。
  * 纯拷贝变换：不修改入参消息对象（日志事件是共享引用）。
  */
-export function hydrateImageRefs(db: DatabaseSync, messages: Message[]): Message[] {
+export function hydrateImageRefs(
+  db: DatabaseSync,
+  messages: Message[],
+  cache?: Map<string, { mediaType: string; dataBase64: string }>,
+): Message[] {
   const refs = new Set<string>();
   for (const message of messages) {
     if (message.role === "assistant") continue;
@@ -69,16 +75,42 @@ export function hydrateImageRefs(db: DatabaseSync, messages: Message[]): Message
     }
   }
   if (refs.size === 0) return messages;
-  const blobs = readImageBlobs(db, [...refs]);
+  const missing: string[] = [];
+  for (const ref of refs) {
+    const hit = cache?.get(ref);
+    if (hit !== undefined && cache) {
+      // 真 LRU：命中刷新顺序
+      cache.delete(ref);
+      cache.set(ref, hit);
+    } else if (hit === undefined) {
+      missing.push(ref);
+    }
+  }
+  const fetched = missing.length > 0 ? readImageBlobs(db, missing) : new Map<string, { mediaType: string; dataBase64: string }>();
+  if (cache) {
+    const MAX_BLOB_CACHE_CHARS = 32 * 1024 * 1024;
+    for (const [ref, blob] of fetched) {
+      cache.delete(ref);
+      cache.set(ref, blob);
+    }
+    let totalChars = 0;
+    for (const v of cache.values()) totalChars += v.dataBase64.length;
+    while (cache.size > 32 || totalChars > MAX_BLOB_CACHE_CHARS) {
+      const oldest = cache.entries().next().value;
+      if (!oldest) break;
+      totalChars -= oldest[1].dataBase64.length;
+      cache.delete(oldest[0]);
+    }
+  }
+  const lookup = (ref: string) => cache?.get(ref) ?? fetched.get(ref);
   return messages.map((message) => {
     if (message.role === "assistant") return message;
     if (!message.content.some((block) => block.type === "image" && block.blobRef !== undefined && block.data === undefined)) return message;
     return {
       ...message,
       content: message.content.map((block) => {
-        // 双字段块（互斥约定被破坏时的防御，评审 m7）：有 data 的原样保留，不因 blobRef 丢掉现成数据
         if (block.type !== "image" || block.blobRef === undefined || block.data !== undefined) return block;
-        const hit = blobs.get(block.blobRef);
+        const hit = lookup(block.blobRef);
         if (hit === undefined) return { type: "text" as const, text: "[图片加载失败]" };
         return { type: "image" as const, mediaType: block.mediaType, data: hit.dataBase64 };
       }) as ContentBlock[],
@@ -119,8 +151,8 @@ export interface ConversationDeps {
   tasks?: TaskStoreLike;
   /** 今天页自定义卡片（2026-10-12 工作台化一期）：create_widget 等四工具的存储；缺省不装配 */
   widgets?: import("./widgets").WidgetStore;
-  /** 微信绑定状态源（A4，2026-10-06）：create_task/update_task 设 wechat 渠道时结果回报绑定真相；缺省不回报 */
-  wechatStatus?(uid: string): { bound: boolean; state: "active" | "expired"; lastMsgTs?: number };
+  /** 微信绑定状态源（A4，2026-10-06；2026-12-25 切企业微信插件）：create_task/update_task 设 wechat 渠道时结果回报绑定真相 */
+  wechatStatus?(uid: string): { bound: boolean; state: "active" | "disabled" };
   /** 一轮对话完成（agent.whenIdle 后）的回调——记忆提取去抖登记用；缺省不触发 */
   onTurnDone?(uid: string): void;
   /** 回合超时看护阈值（毫秒，2026-11-10 Watchdog 前半）；缺省 20 分钟，生产从 OP_TURN_MAX_MS 读入 */
@@ -140,6 +172,7 @@ export interface MemoryStoreLike {
 export interface MemoryVectorLike {
   /** null = 语义召回不可用（未配置/超时/失败），调用方退纯词法 */
   recallHits(uid: string, query: string, options?: { scope?: "situational" | "all"; limit?: number }): Promise<MemoryVectorHit[] | null>;
+  embedNewItems?(uid: string, items: import("./memory").MemoryItem[]): Promise<void>;
 }
 
 /** 测试替身面（避免循环依赖具体类） */
@@ -256,13 +289,22 @@ function rowToEntry(row: ConversationRow): ConversationEntry {
 
 export class ConversationStore {
   private pool = new Map<string, Agent>();
+  private poolLastUsed = new Map<string, number>();
+  private blobCache = new Map<string, { mediaType: string; dataBase64: string }>();
+  private static readonly POOL_MAX_ENTRIES = 64;
+  private static readonly POOL_IDLE_TTL_MS = 15 * 60_000;
   private assembling = new Map<string, Promise<Agent>>();
+  private evictGen = new Map<string, number>();
+  private poolDirty = new Set<string>();
+  private activeStreams = new Map<string, number>();
   /** 本回合思考开关（send() 写入、onRequest 闭包读；缺省 = 端点方言各自决定，智谱 coding 缺省关） */
   private turnThinking = new Map<string, boolean>();
 
   /** 回合开始跟踪（2026-11-10 超时看护）：watch key（uid:conversationId）→ 本轮连续运行的起始时钟读数；
    * status=running 置入（同一驱动的连续回合不重置——连续运行超阈同样该停），status 离开 running 清除 */
   private turnStartedAt = new Map<string, number>();
+  /** 会话级 Sticky Query 粘滞缓存（2026-12-25 Phase 2）：低熵短消息/纯图延续上轮实质话题 */
+  private lastStickyQuery = new Map<string, string>();
 
   constructor(
     private deps: ConversationDeps,
@@ -379,6 +421,8 @@ export class ConversationStore {
     this.db
       .prepare("UPDATE conversations SET agent_id = ?, switches_json = ? WHERE cid = ? AND uid = ?")
       .run(agentId, JSON.stringify(meta.switches), cid, uid);
+    // 切换伙伴立即弃池（运行中仅标 dirty 待 idle 后清理，防并发双写同一 cid 日志）
+    this.evictKey(`${uid}:${cid}`);
   }
 
   /**
@@ -409,7 +453,7 @@ export class ConversationStore {
       }
     }
     this.db.prepare("UPDATE conversations SET model_provider_id = ? WHERE cid = ? AND uid = ?").run(providerId, cid, uid);
-    this.pool.delete(`${uid}:${cid}`);
+    this.evictKey(`${uid}:${cid}`);
   }
 
   /** 会话历史里是否出现过图片（切模型/切伙伴的前置检查；SQL 先粗筛再逐条确认） */
@@ -424,10 +468,50 @@ export class ConversationStore {
     return false;
   }
 
+  /** 统一池项弃池：作废在途 assembling；running 时延后标 dirty（force=true 时强制取消并清理） */
+  private evictKey(key: string, force = false): void {
+    this.evictGen.set(key, (this.evictGen.get(key) ?? 0) + 1);
+    const active = this.pool.get(key);
+    if (!force && active?.status === "running") {
+      this.poolDirty.add(key);
+      return;
+    }
+    if (force) active?.cancel();
+    this.pool.delete(key);
+    this.poolLastUsed.delete(key);
+    this.poolDirty.delete(key);
+    this.turnThinking.delete(key);
+    this.turnStartedAt.delete(key);
+    if (force) this.lastStickyQuery.delete(key);
+  }
+
+  /** 记录活跃 SSE 订阅计数，防止 LRU/TTL 淘汰正在直播的会话实例 */
+  trackStream(uid: string, cid: string): () => void {
+    const key = `${uid}:${cid}`;
+    this.activeStreams.set(key, (this.activeStreams.get(key) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = (this.activeStreams.get(key) ?? 1) - 1;
+      if (next <= 0) this.activeStreams.delete(key);
+      else this.activeStreams.set(key, next);
+    };
+  }
+
+  /** 弃池该用户全部会话（技能启停/卸载或 MCP 删除后即时生效） */
+  evictUserConversations(uid: string): void {
+    const prefix = `${uid}:`;
+    const keys = new Set<string>([...this.pool.keys(), ...this.assembling.keys()]);
+    for (const key of keys) {
+      if (key.startsWith(prefix)) this.evictKey(key);
+    }
+  }
+
   /** 弃池某伙伴绑定的全部会话（改伙伴默认模型后热更用：下一回合按新模型重装配） */
   evictAgentConversations(uid: string, agentId: string): void {
     const rows = this.db.prepare("SELECT cid FROM conversations WHERE uid = ? AND agent_id = ?").all(uid, agentId) as unknown as { cid: string }[];
-    for (const row of rows) this.pool.delete(`${uid}:${row.cid}`);
+    for (const row of rows) this.evictKey(`${uid}:${row.cid}`);
   }
 
   /**
@@ -448,7 +532,7 @@ export class ConversationStore {
       | undefined;
     for (const row of rows) {
       const effective = row.model_provider_id ?? (row.agent_id ? (agentProvider.get(row.agent_id) ?? null) : null) ?? global?.provider_id ?? null;
-      if (effective === providerId) this.pool.delete(`${uid}:${row.cid}`);
+      if (effective === providerId) this.evictKey(`${uid}:${row.cid}`);
     }
   }
 
@@ -457,7 +541,7 @@ export class ConversationStore {
     const result = this.db.prepare("DELETE FROM conversations WHERE cid = ? AND uid = ?").run(cid, uid);
     if (result.changes === 0) throw new Error(`conversation "${cid}" 不存在`);
     this.db.prepare("DELETE FROM conversation_events WHERE cid = ?").run(cid);
-    this.pool.delete(`${uid}:${cid}`);
+    this.evictKey(`${uid}:${cid}`, true);
   }
 
   /**
@@ -509,16 +593,44 @@ export class ConversationStore {
     return { title };
   }
 
-  /** 池化装配：同 key 恒同一 Agent 实例；并发调用共享同一次装配 */
+  /** 池化装配：同 key 恒同一 Agent 实例；LRU 上限 64 + 15min 空闲驱逐（跳过 running 与活跃 SSE 订阅会话） */
   private async pooled(key: string, assemble: () => Promise<Agent>): Promise<Agent> {
+    const now = this.deps.now();
+    // 先清幽灵键并执行空闲驱逐（跳过运行中及有活跃订阅的会话）
+    for (const [k, last] of this.poolLastUsed) {
+      if (!this.pool.has(k)) {
+        this.poolLastUsed.delete(k);
+        continue;
+      }
+      if (k === key || now - last <= ConversationStore.POOL_IDLE_TTL_MS) continue;
+      if (this.pool.get(k)?.status !== "running" && (this.activeStreams.get(k) ?? 0) === 0) {
+        this.evictKey(k);
+      }
+    }
     const cached = this.pool.get(key);
-    if (cached) return cached;
+    if (cached) {
+      this.poolLastUsed.set(key, now);
+      return cached;
+    }
     const pending = this.assembling.get(key);
     if (pending) return pending;
-    const creating = assemble().finally(() => this.assembling.delete(key));
+    const gen = this.evictGen.get(key) ?? 0;
+    const creating = assemble().finally(() => {
+      if (this.assembling.get(key) === creating) this.assembling.delete(key);
+    });
     this.assembling.set(key, creating);
     const agent = await creating;
+    // 若装配期间发生弃池（evictGen 已递增），丢弃旧绑定实例不写回 pool
+    if ((this.evictGen.get(key) ?? 0) !== gen) return agent;
     this.pool.set(key, agent);
+    this.poolLastUsed.set(key, now);
+    while (this.pool.size > ConversationStore.POOL_MAX_ENTRIES) {
+      const oldest = [...this.poolLastUsed.entries()]
+        .filter(([k]) => k !== key && this.pool.has(k) && this.pool.get(k)?.status !== "running" && (this.activeStreams.get(k) ?? 0) === 0)
+        .sort((a, b) => a[1] - b[1])[0];
+      if (!oldest) break;
+      this.evictKey(oldest[0]);
+    }
     return agent;
   }
 
@@ -613,6 +725,7 @@ export class ConversationStore {
               uid,
               runsRoot: this.deps.skillExec.runsRoot,
               randomUUID: () => env.randomUUID(),
+              allowedSkillIds,
             }),
           );
         }
@@ -620,6 +733,14 @@ export class ConversationStore {
     }
     const memoryStore = this.deps.memory as unknown as import("./memory").MemoryStore;
     tools.push(createSavePreferenceTool({ store: memoryStore, uid, now }));
+    tools.push(
+      createManageMemoryTool({
+        store: memoryStore,
+        uid,
+        now,
+        ...(this.deps.memoryVector?.embedNewItems ? { embedNewItems: (vUid, items) => this.deps.memoryVector!.embedNewItems!(vUid, items) } : {}),
+      }),
+    );
     tools.push(
       createSearchMemoryTool({
         store: memoryStore,
@@ -642,17 +763,31 @@ export class ConversationStore {
         }),
       );
     }
-    // 场景标签工具（2026-10-12 工作台化一期）：只给聊天会话——任务会话的 conversationId 是 taskId，不是会话 cid，
-    // 池化装配里聊天 = sessionKey 与 conversationId 同为 cid
-    if (sessionKey === conversationId) {
+    // 场景标签工具（2026-10-12 工作台化一期）：只给非 feed 聊天会话
+    if (sessionKey === conversationId && !conversationId.startsWith(TASK_FEED_CID_PREFIX)) {
       tools.push(...createSceneTools({ uid, cid: conversationId, setScene: (sceneUid, sceneCid, scene) => this.setScene(sceneUid, sceneCid, scene) }).filter(allowByBinding));
     }
     // 今天页自定义卡片工具：任务会话同权（简报任务也能推进度卡）
     if (this.deps.widgets) {
       tools.push(...createWidgetTools({ store: this.deps.widgets, uid }).filter(allowByBinding));
     }
+    const usedToolNames = new Set(tools.map((t) => t.name));
+    usedToolNames.add("compact");
+    usedToolNames.add("read_shadow");
     for (const mcpId of binding.mcps) {
-      tools.push(...(await this.deps.mcps.toolsFor(uid, mcpId)));
+      const mcpTools = await this.deps.mcps.toolsFor(uid, mcpId);
+      const safePrefix = mcpId.replace(/[^A-Za-z0-9_]/g, "_").slice(0, 16) || "mcp";
+      for (const tool of mcpTools) {
+        const rawName = tool.name.replace(/[^A-Za-z0-9_-]/g, "_") || "tool";
+        let finalName = usedToolNames.has(rawName) ? `${safePrefix}__${rawName}` : rawName;
+        if (usedToolNames.has(finalName)) {
+          let suffix = 2;
+          while (usedToolNames.has(`${safePrefix}__${rawName}_${suffix}`)) suffix += 1;
+          finalName = `${safePrefix}__${rawName}_${suffix}`;
+        }
+        usedToolNames.add(finalName);
+        tools.push(finalName === tool.name ? tool : { ...tool, name: finalName });
+      }
     }
 
     // 手动压缩工具（2026-10-19 手动压缩入口）：系统级能力不过能力白名单（与 save_preference 同列）；
@@ -660,6 +795,8 @@ export class ConversationStore {
     let agentRef: Agent | undefined;
     tools.push({
       name: "compact",
+      timeoutMs: 5_000,
+      isConcurrencySafe: () => true,
       description:
         "手动压缩当前会话的上下文：把较早的对话历史摘要化。用户明确要求压缩上下文、精简历史、释放记忆窗口时调用；日常对话不要主动调用。",
       parameters: { type: "object", properties: {} },
@@ -690,8 +827,13 @@ export class ConversationStore {
         // 上下文窗口喂给压缩器判压（0.8 阈值）；缺省 = harness 默认 64K
         ...(config.contextWindow !== undefined ? { contextWindow: config.contextWindow } : {}),
       },
-      // 摘要指令按个人助理定位注入（2026-10-19 摘要指令适配）；不传则 harness 用领域中立的缺省口径
-      compaction: { summaryInstruction: PERSONAL_SUMMARY_INSTRUCTION },
+      // 摘要指令按个人助理定位注入（2026-10-19 摘要指令适配）；非 feed 会话加 28K 热工作区上限（2026-12-25 Phase 1）
+      compaction: {
+        summaryInstruction: PERSONAL_SUMMARY_INSTRUCTION,
+        ...(conversationId.startsWith(TASK_FEED_CID_PREFIX) ? {} : { workingBudgetTokens: 28_000 }),
+      },
+      // 定时任务会话仅投影最近 3 个回合（日志原文保留，配合预折叠今日账本快照把 316K 压至 ~3K tokens）
+      ...(conversationId.startsWith(TASK_FEED_CID_PREFIX) ? { maxRecentTurns: 3 } : {}),
       systemPrompt: () => this.composePromptWithMeta(uid, conversationId, metaOf(), presentDomains),
       // 历史日期锚（2026-11-09 时效可见性）：每回合现读会话时区（与 turnContextFor 钟面同口径），
       // 投影给每条用户消息注入日期行——模型由此看得见每条历史对话发生在哪天，
@@ -703,21 +845,33 @@ export class ConversationStore {
         if (!config.multimodal && request.messages.some((message) => hasImageBlocks(message))) {
           throw new ModelNotMultimodalError();
         }
-        const hydrated = hydrateImageRefs(this.db, request.messages);
-        const next = hydrated === request.messages ? request : { ...request, messages: hydrated };
+        const hydrated = hydrateImageRefs(this.db, request.messages, this.blobCache);
+        const cacheKey = `op_${createHash("sha256").update(`${uid}:${conversationId}`).digest("hex").slice(0, 32)}`;
+        const withKey = {
+          ...(hydrated === request.messages ? request : { ...request, messages: hydrated }),
+          promptCacheKey: cacheKey,
+        };
         const thinking = this.turnThinking.get(`${uid}:${conversationId}`);
-        return thinking === undefined ? next : { ...next, thinking };
+        return thinking === undefined ? withKey : { ...withKey, thinking };
       },
       tools,
       maxStepsPerTurn: 24,
     });
     agentRef = agent;
-    // 回合开始跟踪（2026-11-10 超时看护）：sweepStuckTurns 据此判「运行超过阈值」的会话
+    // 回合开始跟踪（2026-11-10 超时看护）+ 回合结束触发记忆提取去抖（2026-12-25 修复入队瞬间抢跑，兼顾 steer）
     agent.subscribe((event) => {
+      if (event.type === "turn-end") {
+        this.deps.onTurnDone?.(uid);
+        return;
+      }
       if (event.type !== "status") return;
       const watchKey = `${uid}:${conversationId}`;
-      if (event.status === "running") this.turnStartedAt.set(watchKey, this.deps.now());
-      else this.turnStartedAt.delete(watchKey);
+      if (event.status === "running") {
+        this.turnStartedAt.set(watchKey, this.deps.now());
+      } else {
+        this.turnStartedAt.delete(watchKey);
+        if (this.poolDirty.has(watchKey)) this.evictKey(watchKey);
+      }
     });
     return agent;
   }
@@ -761,10 +915,30 @@ export class ConversationStore {
     return config.platform ? `当前底座：${config.platform} · ${config.model}` : `当前底座：${config.model}`;
   }
 
-  /** 任务触发回合的上下文（main.ts taskRunner 直投 followup 时携带）：与 send 同口径（钟面 + 模型身份行 + 技能目录 + 记忆召回，query = 触发消息文本） */
+  /** 任务触发回合的上下文（main.ts taskRunner 直投 followup 时携带）：
+   * 钟面 + 模型身份行 + 技能目录 + 0-token 预折叠今日账本状态卡（≤900 字，常规简报 1-step 直出）+ 记忆召回 */
   async taskFeedContext(uid: string, cid: string, query: string): Promise<string> {
     const config = await this.deps.modelConfigFor(uid, this.effectiveProviderId(uid, this.dbMetaSync(uid, cid)));
-    return this.turnContextFor(uid, cid, query, undefined, this.modelIdentityLine(config));
+    const tz = this.deps.tzOffsetMinutes?.(uid) ?? -new Date().getTimezoneOffset();
+    const ledger = await this.deps.ledgerFor(uid);
+    const view = todayView(ledger.readAll(), this.deps.now(), tz);
+    const undone = view.plans.filter((p) => p.state !== "done");
+    const doneToday = view.plans.filter((p) => p.doneToday);
+    const lines = [
+      `〔今日账本快照 ${view.date}〕流水 ${view.flows.length} 笔、计划 ${view.plans.length} 个（未完成 ${undone.length} 个）、连续记录 ${view.streakDays} 天`,
+    ];
+    if (view.top3.length > 0) {
+      lines.push(`今日必做：${view.top3.map((t) => `${t.title}${t.progress ? ` ${t.progress}` : ""}(${t.planId ?? ""})`).join("；")}`);
+    }
+    if (undone.length > 0) {
+      lines.push(`未完成：${undone.slice(0, 8).map((p) => `${p.title}(${p.planId}${p.timesPerPeriod !== undefined ? ` ${p.periodCount ?? 0}/${p.timesPerPeriod}` : `, ${p.state}`}${p.due ? `, 截止${p.due}` : ""})`).join("、")}`);
+    }
+    if (doneToday.length > 0) {
+      lines.push(`今日完成：${doneToday.slice(0, 8).map((p) => p.title).join("、")}`);
+    }
+    const snapshot = [...lines.join("\n")].slice(0, 900).join("");
+    const base = this.turnContextFor(uid, cid, query, undefined, this.modelIdentityLine(config));
+    return [base, snapshot].filter((part) => part !== "").join("\n\n");
   }
 
   /** 守则段注入域集合 = 装配期快照（与 tools 面同源）；人设仍每步重读（热更） */
@@ -804,15 +978,26 @@ export class ConversationStore {
     else this.turnThinking.set(`${uid}:${cid}`, opts.thinking);
     const agent = await this.agent(uid, cid);
     const content: ContentBlock[] = [...(text !== "" ? [{ type: "text" as const, text }] : []), ...attachments];
-    const query = flattenText({ role: "user", content });
-    // null（未配置/超时/失败/纯图片消息）→ 本回合退纯词法召回
+    const rawQuery = flattenText({ role: "user", content }).trim();
+    const stickyKey = `${uid}:${cid}`;
+    const prevSticky = this.lastStickyQuery.get(stickyKey) ?? "";
+    const isLowEntropy = [...rawQuery].length < 8;
+    const query = isLowEntropy && prevSticky !== "" ? `${prevSticky} ${rawQuery}`.trim() : rawQuery;
+    if (!isLowEntropy && rawQuery !== "") {
+      this.lastStickyQuery.delete(stickyKey);
+      this.lastStickyQuery.set(stickyKey, rawQuery.slice(0, 160));
+      while (this.lastStickyQuery.size > 256) {
+        const oldest = this.lastStickyQuery.keys().next().value;
+        if (oldest === undefined) break;
+        this.lastStickyQuery.delete(oldest);
+      }
+    }
+    // null（未配置/超时/失败/纯图片消息）→ 本回合退 FTS5/词法召回
     const hits =
       this.deps.memoryVector && query.trim() !== ""
         ? await this.deps.memoryVector.recallHits(uid, query, { scope: "situational" })
         : null;
     agent.followup(content, this.mergeTurnContext(uid, cid, text, this.turnContextFor(uid, cid, query, hits ?? undefined, this.modelIdentityLine(config))));
-    // 记忆提取去抖登记（立即发、90s 后才跑——给回合收尾留时间；未落盘的消息由水位线 diff 下轮兜底）
-    this.deps.onTurnDone?.(uid);
   }
 
   /**

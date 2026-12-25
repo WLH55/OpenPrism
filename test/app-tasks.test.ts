@@ -428,9 +428,12 @@ describe("任务工具四件套（双入口之二；2026-09-04 补 CRUD）", () 
     expect(result.tasks.find((t) => t.title === "每日简报")!.builtin).toBe("daily-brief");
     expect(result.tasks.find((t) => t.title === "喝水")!.builtin).toBeUndefined();
     const blocks = by("query_tasks").output.render!({}, result) as { text: string }[];
-    expect(blocks[0]!.text).toContain("每日简报（内置·微信推送）");
-    expect(blocks[0]!.text).toContain("喝水（站内通知）");
-    expect(blocks[0]!.text).not.toContain("喝水（内置");
+    expect(blocks[0]!.text).toContain("每日简报（内置·wechat）");
+    expect(blocks[0]!.text).toContain("喝水（inapp）");
+    const uiSummary = by("query_tasks").output.renderForUi?.({}, result) ?? "";
+    expect(uiSummary).toContain("每日简报（内置·微信推送）");
+    expect(uiSummary).toContain("喝水（站内通知）");
+    expect(uiSummary).not.toContain("喝水（内置");
   });
 
   it("update_task：停用/改触发；坏 trigger 拒绝；空 patch 拒绝", async () => {
@@ -485,32 +488,32 @@ describe("TaskStore（任务级通知渠道，2026-09-27）", () => {
   });
 });
 
-describe("微信绑定真相回报（A4，2026-10-06）+ 内置保活文案（C）", () => {
+describe("微信绑定真相回报（企业微信插件通道，2026-12-25 Phase 1）", () => {
   const NOW = Date.UTC(2026, 9, 6, 0, 0, 0);
   const ctx = { signal: new AbortController().signal, env: nodeEnv };
 
-  it("create_task 设 wechat 渠道：结果回报 wechatBind（active 带 lastMsgMinutesAgo / unbound / expired）；未注入状态源不带字段；inapp 渠道不查", async () => {
-    const mk = (wechatStatus?: () => { bound: boolean; state: "active" | "expired"; lastMsgTs?: number }) => {
+  it("create_task 设 wechat 渠道：结果回报 wechatBind（active / unbound / disabled）；未注入状态源不带字段；inapp 渠道不查", async () => {
+    const mk = (wechatStatus?: () => { bound: boolean; state: "active" | "disabled" }) => {
       let seq = 0;
       const store = new TaskStore({ db: testDb(), now: () => 1, randomUUID: () => `tid-wb-${++seq}` });
       const tools = createTaskTools({ store, uid: "u-wb", now: () => NOW, ...(wechatStatus ? { wechatStatus } : {}) });
       return { store, by: (name: string) => tools.find((t) => t.name === name)! };
     };
     const args = { title: "喝水", instruction: "x", trigger: { kind: "daily", time: "10:00" }, notifyChannel: "wechat" };
-    // 已绑定 + 2 小时前回过消息（NOW=10-6 00:00 UTC）
-    const ok = mk(() => ({ bound: true, state: "active" as const, lastMsgTs: NOW - 2 * 3600_000 }));
-    const r1 = (await ok.by("create_task").execute(args, ctx)) as { taskId: string; wechatBind?: { state: string; lastMsgMinutesAgo?: number; note: string } };
-    expect(r1.wechatBind).toMatchObject({ state: "active", lastMsgMinutesAgo: 120 });
-    expect(r1.wechatBind!.note).toContain("已绑定");
-    // 未绑定 → unbound + 引导扫码
-    const no = mk(() => ({ bound: false, state: "active" as const }));
+    // 已绑定且启用 → active
+    const ok = mk(() => ({ bound: true, state: "active" as const }));
+    const r1 = (await ok.by("create_task").execute(args, ctx)) as { taskId: string; wechatBind?: { state: string; note: string } };
+    expect(r1.wechatBind).toMatchObject({ state: "active" });
+    expect(r1.wechatBind!.note).toContain("已配置");
+    // 未绑定 → unbound + 引导配置 IM 通道
+    const no = mk(() => ({ bound: false, state: "disabled" as const }));
     const r2 = (await no.by("create_task").execute(args, ctx)) as { wechatBind?: { state: string; note: string } };
     expect(r2.wechatBind).toMatchObject({ state: "unbound" });
     expect(r2.wechatBind!.note).toContain("IM 通道");
-    // 绑定过期 → expired + 重新扫码
-    const ex = mk(() => ({ bound: true, state: "expired" as const }));
+    // 已配置但停用 → disabled
+    const ex = mk(() => ({ bound: true, state: "disabled" as const }));
     const r3 = (await ex.by("create_task").execute(args, ctx)) as { wechatBind?: { state: string } };
-    expect(r3.wechatBind).toMatchObject({ state: "expired" });
+    expect(r3.wechatBind).toMatchObject({ state: "disabled" });
     // 未注入状态源（旧装配/纯 store 测试）→ 不带字段（向后兼容）
     const legacy = mk();
     const r4 = (await legacy.by("create_task").execute(args, ctx)) as { wechatBind?: unknown };
@@ -522,7 +525,7 @@ describe("微信绑定真相回报（A4，2026-10-06）+ 内置保活文案（C�
 
   it("update_task 改 wechat 渠道：同样回报 wechatBind（改 inapp / 其他字段不查）", async () => {
     const store = new TaskStore({ db: testDb(), now: () => 1, randomUUID: () => "tid-wb2" });
-    const tools = createTaskTools({ store, uid: "u-wb2", now: () => NOW, wechatStatus: () => ({ bound: false, state: "active" }) });
+    const tools = createTaskTools({ store, uid: "u-wb2", now: () => NOW, wechatStatus: () => ({ bound: false, state: "disabled" }) });
     const by = (name: string) => tools.find((t) => t.name === name)!;
     const task = await store.create("u-wb2", { title: "T", instruction: "x", trigger: { kind: "daily", time: "09:00" } });
     const r1 = (await by("update_task").execute({ taskId: task.id, notifyChannel: "wechat" }, ctx)) as { wechatBind?: { state: string } };
@@ -533,15 +536,35 @@ describe("微信绑定真相回报（A4，2026-10-06）+ 内置保活文案（C�
     expect(r3.wechatBind).toBeUndefined();
   });
 
-  it("内置文案（C 2026-10-06）：简报/汇报指令含「约 12 小时」保活引导；周复盘不含（窗口按天计）", () => {
+  it("内置文案（2026-12-25 去 12h 保活引导）：简报/汇报不含「12 小时」，提及预注入快照", () => {
     const tpls = builtinTaskTemplates();
     const brief = tpls.find((t) => t.builtin === "daily-brief")!;
     const report = tpls.find((t) => t.builtin === "daily-report")!;
     const weekly = tpls.find((t) => t.builtin === "weekly-review")!;
-    expect(brief.instruction).toContain("12 小时");
-    expect(brief.instruction).toContain("回");
-    expect(report.instruction).toContain("12 小时");
+    expect(brief.instruction).not.toContain("12 小时");
+    expect(brief.instruction).toContain("快照");
+    expect(report.instruction).not.toContain("12 小时");
+    expect(report.instruction).toContain("快照");
     expect(weekly.instruction).not.toContain("12 小时");
+  });
+
+  it("Scheduler.canRunUid：未配置模型的用户直接跳过，不产出失败 run", async () => {
+    const db = testDb();
+    const store = new TaskStore({ db, now: () => T("2026-09-03T00:00:00Z"), randomUUID: () => "tid-skip" });
+    await store.create("u-no-model", { title: "T", instruction: "x", trigger: { kind: "daily", time: "23:00" }, tzOffsetMinutes: TZ });
+    const executed: string[] = [];
+    const scheduler = new Scheduler({
+      uids: () => ["u-no-model"],
+      tasks: store,
+      now: () => T("2026-09-03T15:01:00Z"),
+      canRunUid: (uid) => uid !== "u-no-model",
+      runTask: async (uid) => {
+        executed.push(uid);
+      },
+    });
+    await scheduler.tick();
+    expect(executed).toEqual([]);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM task_runs WHERE uid = ?").get("u-no-model")).toEqual({ n: 0 });
   });
 });
 

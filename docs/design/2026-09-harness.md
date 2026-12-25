@@ -73,13 +73,13 @@ kick()    外层：while (turn())——Inbox 有待处理就开新 Turn
 
 OpenAI 兼容协议（覆盖 DeepSeek/GLM/Qwen/Moonshot/OpenRouter）：SSE 流式（`expo/fetch` 风格的注入 fetch，工具调用按 index 跨 chunk 累积、带状态 TextDecoder 防中文截断）+ 非流式；usage 从 `usage` chunk 归一（`prompt_tokens` 减去缓存命中为未缓存输入）。
 
-**思维链透传**（真实冒烟后补，2026-09-03）：reasoning 模型输出的思考过程（`reasoning_content`/`reasoning` 字段）经 adapter 捕获——增量走 `onReasoningDelta` 活体事件、全文随 assistant 消息落日志。**只展示不回传**：wire 映射剔除、压力计量不计、abort 部分保留时与正文一起留存。
+**思维链透传**（真实冒烟后补，2026-09-03；2026-12-25 Phase 3 更新）：reasoning 模型输出的思考过程（`reasoning_content`/`reasoning` 字段）经 adapter 捕获——增量走 `onReasoningDelta` 活体事件、全文随 assistant 消息落日志。默认不回传；仅在同 Turn 工具循环（DeepSeek / Z.ai coding / 显式 `thinking: true`）中按协议回传最后一条用户消息之后的 `reasoning_content`。压力计量不计、abort 部分保留时与正文一起留存。
 
 ## 5. 上下文管理（context/）
 
 ### 5.1 token 计量（双轨）
 
-- **启发式**（实时压力判断）：chars/4 + 每内容块 4 + 每消息 role 开销 4；
+- **校准启发式**（实时压力判断，2026-12-25 Phase 1）：CJK 字符 1.0 + 非 CJK 0.3 + 每内容块 4 + 每消息 role 开销 4，并基于历史精确 `usage.input` 动态锚定校准；
 - **精确 usage**（账单统计）：input / output / cacheRead（deepseek 缓存命中从 prompt_tokens 中减出）。
 
 ### 5.2 压力与触发
@@ -111,7 +111,7 @@ interface ToolDefinition {
   name: string
   description: string
   parameters: JsonSchema            // 发给模型的 schema
-  output: { schema: JsonSchema; render(args, value): ContentBlock[] }
+  output: { schema: JsonSchema; render(args, value): ContentBlock[]; renderForUi?(args, value): string }
   execute(args: unknown, ctx: ToolRunContext): Promise<unknown>   // 返回 canonical JSON
   timeoutMs?: number                // 自声明，无全局默认，绝不发给模型
   isConcurrencySafe?(args): boolean // 未声明/抛错/非 true 一律 exclusive（fail-closed）
@@ -123,7 +123,7 @@ interface ToolDefinition {
 
 ### 6.2 执行管线
 
-`tool/call` 先落日志再执行 → 超时包装（派生 deadline 信号；超时返回 `Error: tool call timed out after Nms`，`code: TOOL_TIMEOUT`）→ 工具体 → **isError 归一化**：七种失败路径（工具体抛错 / 输出违约 / 快照失败 / 超时 / 取消前 / 取消后 / 管线自身抛错）全部收敛为 `{ isError: true, error: { message, code } }`，模型永远收到合法 `tool/result` → `tools/result` 冻结落日志。
+`tool/call` 先落日志再执行 → 入参 `__parseError` / Schema 预校验（`TOOL_ARGS_PARSE_ERROR` / `TOOL_ARGS_INVALID`）→ 超时包装（派生 deadline 信号；超时返回 `Error: tool call timed out after Nms`，`code: TOOL_TIMEOUT`）→ 工具体 → **isError 归一化**：失败路径全部收敛为 `{ isError: true, error: { message, code } }`，模型永远收到合法 `tool/result` → `tools/result` 冻结落日志（可选 `uiSummary` 仅用于前端展示，不进模型投影）。
 
 ### 6.3 并发调度
 

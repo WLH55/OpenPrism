@@ -18,6 +18,7 @@ export interface DockerExecResult {
 export interface DockerRunnerOpts {
   input?: Buffer;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface DockerRunnerResult {
@@ -38,12 +39,26 @@ function collectTo(chunks: Buffer[], chunk: Buffer): void {
 
 export const realDockerRunner: DockerRunner = (cmd, args, opts) =>
   new Promise<DockerRunnerResult>((resolve, reject) => {
+    if (opts?.signal?.aborted) {
+      reject(new Error("docker aborted"));
+      return;
+    }
     const child = spawn(cmd, args, { stdio: ["pipe", "pipe", "pipe"] });
+    child.stdin.on("error", () => {});
     const out: Buffer[] = [];
     const err: Buffer[] = [];
     let killed = false;
+    let aborted = false;
     child.stdout.on("data", (chunk: Buffer) => collectTo(out, chunk));
     child.stderr.on("data", (chunk: Buffer) => collectTo(err, chunk));
+    const onAbort = () => {
+      aborted = true;
+      child.kill("SIGKILL");
+    };
+    if (opts?.signal) {
+      if (opts.signal.aborted) onAbort();
+      else opts.signal.addEventListener("abort", onAbort, { once: true });
+    }
     const timer =
       opts?.timeoutMs !== undefined
         ? setTimeout(() => {
@@ -53,12 +68,20 @@ export const realDockerRunner: DockerRunner = (cmd, args, opts) =>
         : undefined;
     if (timer && typeof timer.unref === "function") timer.unref();
     child.stdin.end(opts?.input);
-    child.on("error", (error) => {
+    const cleanup = () => {
       if (timer !== undefined) clearTimeout(timer);
+      opts?.signal?.removeEventListener("abort", onAbort);
+    };
+    child.on("error", (error) => {
+      cleanup();
       reject(error);
     });
     child.on("close", (code) => {
-      if (timer !== undefined) clearTimeout(timer);
+      cleanup();
+      if (aborted) {
+        reject(new Error(`docker ${args[0] ?? ""} 已取消`));
+        return;
+      }
       if (killed) {
         reject(new Error(`docker ${args[0] ?? ""} 超时（${opts?.timeoutMs}ms）已终止`));
         return;
@@ -73,6 +96,7 @@ export interface ScriptRunOptions {
   /** 宿主机运行目录（挂载为容器 /home/skill/run；产物写其 output 子目录） */
   runDir: string;
   env?: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 export interface DockerClient {
@@ -133,6 +157,12 @@ export class NodeDockerClient implements DockerClient {
       "-d",
       "--name",
       name,
+      "--memory",
+      "1024m",
+      "--cpus",
+      "2",
+      "--pids-limit",
+      "128",
       SKILL_BASE_IMAGE,
       "sleep",
       "infinity",
@@ -163,34 +193,52 @@ export class NodeDockerClient implements DockerClient {
 
   async removeContainer(container: string): Promise<void> {
     try {
-      await this.runner("docker", ["rm", "-f", container]);
+      await this.runner("docker", ["rm", "-f", container], { timeoutMs: 10_000 });
     } catch {
-      // 容器已被守护进程回收属正常清理路径
+      // 容器已被守护进程回收或超时属正常清理路径
     }
   }
 
   async runScript(imageTag: string, opts: ScriptRunOptions): Promise<DockerExecResult> {
+    const containerName = `op-skill-${randomUUID().slice(0, 12)}`;
     const envArgs = Object.entries({ SKILL_OUTPUT_DIR: "/home/skill/run/output", ...(opts.env ?? {}) }).flatMap(
       ([key, value]) => ["-e", `${key}=${value}`],
     );
-    const result = await this.runner(
-      "docker",
-      [
-        "run",
-        "--rm",
-        "-v",
-        `${opts.runDir}:/home/skill/run`,
-        ...envArgs,
-        "-w",
-        "/home/skill",
-        imageTag,
-        "bash",
-        "-c",
-        opts.command,
-      ],
-      { timeoutMs: opts.timeoutMs },
-    );
-    return { exitCode: result.code, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+    try {
+      const result = await this.runner(
+        "docker",
+        [
+          "run",
+          "--rm",
+          "--name",
+          containerName,
+          "--memory",
+          "512m",
+          "--memory-swap=512m",
+          "--cpus",
+          "1",
+          "--pids-limit",
+          "64",
+          "--cap-drop=ALL",
+          "--security-opt=no-new-privileges",
+          "-v",
+          `${opts.runDir}:/home/skill/run`,
+          ...envArgs,
+          "-w",
+          "/home/skill",
+          imageTag,
+          "bash",
+          "-c",
+          opts.command,
+        ],
+        { timeoutMs: opts.timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) },
+      );
+      return { exitCode: result.code, stdout: result.stdout.toString(), stderr: result.stderr.toString() };
+    } catch (error) {
+      // 超时/取消时强制清理命名容器，防止僵尸容器残留（2026-12-25 Phase 3）
+      await this.removeContainer(containerName);
+      throw error;
+    }
   }
 
   async imageExists(tag: string): Promise<boolean> {

@@ -26,7 +26,7 @@ import {
 } from "./secretbox";
 import type { Ledger } from "./ledger";
 import { categoryView, listCategories, progressView, todayView } from "./fold";
-import { mergePlanUpdate, parseAt, PLAN_DETAILS_MAX_CHARS } from "./plans";
+import { mergePlanUpdate, normalizeWeekdays, parseAt, PLAN_DETAILS_MAX_CHARS } from "./plans";
 import type { PlanRecord } from "./ledger";
 import { buildExportJson, buildExportMarkdown, type ExportConversation } from "./export";
 import { ModelNotConfiguredError, ModelNotMultimodalError, type ConversationStore } from "./conversations";
@@ -44,7 +44,7 @@ import type { McpRegistry } from "./mcp";
 import { MEMORY_KINDS, MEMORY_STATUSES, type MemoryItem, type MemoryKind, type MemoryStatus, type MemoryStore } from "./memory";
 import type { MemoryExtractor } from "./memory-extract";
 import { forgetTopic, listUnpromotedTopics, promoteTopicManually, restoreTopic } from "./memory-topics";
-import type { WechatBridge } from "./wechat-bridge";
+import type { WecomBridge, WecomConfigInput } from "./wecom";
 import { gatewayExtraHeaders, timeoutSignal, MODEL_TEST_TIMEOUT_MS } from "./provider-gateways";
 
 export interface ServerDeps {
@@ -84,8 +84,8 @@ export interface ServerDeps {
   notifications: import("./notify").NotificationStore;
   /** 手动/调度共用的任务执行体（main 装配；测试注入 mock） */
   taskRunner(uid: string, task: import("./tasks").TaskDef, run: import("./tasks").TaskRunTrigger): Promise<void>;
-  /** 微信桥（2026-09-27）：IM 绑定路由用；缺省 = 未装配（相关路由 404）；测试注入 fake fetch 驱动的桥 */
-  wechat?: WechatBridge;
+  /** 企业微信自建应用（微信插件）唯一微信双向通道（2026-12-25 Phase 1）；缺省 = 未装配（相关路由 404） */
+  wecom?: WecomBridge;
   /** 今天页自定义卡片（2026-10-12 工作台化一期）：REST CRUD；缺省 = 未装配（相关路由 404） */
   widgets?: import("./widgets").WidgetStore;
   /** 技能安装流水线（2026-10-21 Docker 沙箱化）；缺省 = 安装相关路由 503 */
@@ -158,6 +158,22 @@ function readZipUpload(req: IncomingMessage): Promise<{ fileName: string; bytes:
     });
     req.pipe(bb);
   });
+}
+
+async function readRawText(req: IncomingMessage, limit: number = BODY_LIMIT): Promise<string> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw new Error("request body too large");
+    chunks.push(chunk as Buffer);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+function sendPlain(res: ServerResponse, status: number, body: string): void {
+  res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" });
+  res.end(body);
 }
 
 function cookieToken(req: IncomingMessage): string | undefined {
@@ -310,6 +326,41 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
 
   if (method === "GET" && path === "/api/health") {
     return sendJson(res, 200, { ok: true });
+  }
+
+  // 企业微信官方回调（无需登录态，由每用户专属 token + EncodingAESKey 验签解密把关；对外统一模糊 403 防 UID 枚举）
+  const wecomCbMatch = /^\/api\/wecom\/callback\/([^/]+)$/.exec(path);
+  if (wecomCbMatch) {
+    if (!deps.wecom) return sendError(res, 404, "wecom bridge not configured");
+    let targetUid: string;
+    try {
+      targetUid = decodeURIComponent(wecomCbMatch[1]!);
+    } catch {
+      return sendPlain(res, 400, "invalid callback path");
+    }
+    if (method === "GET") {
+      try {
+        return sendPlain(res, 200, deps.wecom.verifyUrl(targetUid, url.searchParams));
+      } catch (error) {
+        console.error("[wecom] 回调 URL 校验失败:", String((error as Error).message).slice(0, 200));
+        return sendPlain(res, 403, "forbidden");
+      }
+    }
+    if (method === "POST") {
+      let rawXml: string;
+      try {
+        rawXml = await readRawText(req);
+      } catch (error) {
+        return sendPlain(res, /too large/i.test(String((error as Error).message)) ? 413 : 400, "invalid body");
+      }
+      try {
+        await deps.wecom.handleCallback(targetUid, url.searchParams, rawXml);
+        return sendPlain(res, 200, "");
+      } catch (error) {
+        console.error("[wecom] 回调处理拒绝:", String((error as Error).message).slice(0, 200));
+        return sendPlain(res, 403, "forbidden");
+      }
+    }
   }
 
   // 静态资源（web/dist）：登录页本身无需登录；认证门只管 /api/*
@@ -695,11 +746,13 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
         "X-Accel-Buffering": "no",
       });
       res.write(`data: ${JSON.stringify({ type: "status", status: agent.status })}\n\n`);
+      const untrack = deps.conversations.trackStream(uid, cid);
       const unsubscribe = agent.subscribe((event) => {
         res.write(`data: ${JSON.stringify(event)}\n\n`);
       });
       const heartbeat = setInterval(() => res.write(": ping\n\n"), 25000);
       req.on("close", () => {
+        untrack();
         unsubscribe();
         clearInterval(heartbeat);
       });
@@ -760,49 +813,49 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     }
   }
 
-  // ── 微信桥（2026-09-27）：iLink 扫码绑定四路由 ──────────
-  if (path === "/api/wechat/bind/qrcode" && method === "POST") {
-    if (!deps.wechat) return sendError(res, 404, "wechat bridge not configured");
+  // ── 企业微信自建应用（微信插件）配置与对话伙伴路由（2026-12-25 唯一微信入口） ──
+  if (path === "/api/wecom/config" && method === "GET") {
+    if (!deps.wecom) return sendError(res, 404, "wecom bridge not configured");
+    return sendJson(res, 200, deps.wecom.getConfig(uid));
+  }
+  if (path === "/api/wecom/config" && method === "PUT") {
+    if (!deps.wecom) return sendError(res, 404, "wecom bridge not configured");
+    const body = (await readBody(req)) as Partial<WecomConfigInput>;
     try {
-      const qr = await deps.wechat.newQRCode(uid);
-      return sendJson(res, 200, qr);
+      const saved = deps.wecom.saveConfig(uid, {
+        corpId: String(body.corpId ?? ""),
+        agentId: Number(body.agentId),
+        ...(body.secret !== undefined ? { secret: String(body.secret) } : {}),
+        ...(body.token !== undefined ? { token: String(body.token) } : {}),
+        ...(body.encodingAesKey !== undefined ? { encodingAesKey: String(body.encodingAesKey) } : {}),
+        allowUser: String(body.allowUser ?? ""),
+        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+      });
+      return sendJson(res, 200, saved);
     } catch (error) {
-      return sendError(res, 502, `获取登录二维码失败：${String((error as Error).message).slice(0, 200)}`);
+      return sendError(res, 400, String((error as Error).message));
     }
   }
-  if (path === "/api/wechat/bind/status" && method === "GET") {
-    if (!deps.wechat) return sendError(res, 404, "wechat bridge not configured");
-    const qrcode = url.searchParams.get("qrcode") ?? "";
-    if (qrcode === "") return sendError(res, 400, "qrcode 必填");
-    try {
-      const result = await deps.wechat.pollQRStatus(uid, qrcode);
-      if (!result) return sendError(res, 403, "二维码无效或不属于当前账号（重新获取）");
-      // confirmed：凭据落当前登录用户并启动轮询（申请二维码时已记归属，路由身份即绑定身份）
-      if (result.status === "confirmed" && result.creds) await deps.wechat.bind(uid, result.creds);
-      return sendJson(res, 200, { status: result.status });
-    } catch (error) {
-      return sendError(res, 502, `查询扫码状态失败：${String((error as Error).message).slice(0, 200)}`);
-    }
-  }
-  if (path === "/api/wechat/bind" && method === "GET") {
-    if (!deps.wechat) return sendError(res, 404, "wechat bridge not configured");
-    return sendJson(res, 200, deps.wechat.status(uid));
-  }
-  if (path === "/api/wechat/bind" && method === "DELETE") {
-    if (!deps.wechat) return sendError(res, 404, "wechat bridge not configured");
-    await deps.wechat.unbind(uid);
+  if (path === "/api/wecom/config" && method === "DELETE") {
+    if (!deps.wecom) return sendError(res, 404, "wecom bridge not configured");
+    deps.wecom.deleteConfig(uid);
     return sendJson(res, 200, { ok: true });
   }
-  // 「微信对话」会话的伙伴绑定（2026-09-28 增补）：null = 默认助手；切换对 web/微信同步生效
-  if (path === "/api/wechat/bind/agent" && method === "GET") {
-    if (!deps.wechat) return sendError(res, 404, "wechat bridge not configured");
-    return sendJson(res, 200, { agentId: await deps.wechat.currentAgent(uid) });
+  if (path === "/api/wecom/test" && method === "POST") {
+    if (!deps.wecom) return sendError(res, 404, "wecom bridge not configured");
+    const outcome = await deps.wecom.testSend(uid);
+    if (!outcome.delivered) return sendError(res, outcome.reason === "unbound" ? 400 : 502, outcome.message ?? outcome.reason);
+    return sendJson(res, 200, { ok: true });
   }
-  if (path === "/api/wechat/bind/agent" && method === "PUT") {
-    if (!deps.wechat) return sendError(res, 404, "wechat bridge not configured");
+  if (path === "/api/wecom/agent" && method === "GET") {
+    if (!deps.wecom) return sendError(res, 404, "wecom bridge not configured");
+    return sendJson(res, 200, { agentId: await deps.wecom.currentAgent(uid) });
+  }
+  if (path === "/api/wecom/agent" && method === "PUT") {
+    if (!deps.wecom) return sendError(res, 404, "wecom bridge not configured");
     const body = (await readBody(req)) as { agentId?: string | null };
     try {
-      await deps.wechat.switchAgent(uid, body.agentId ?? null);
+      await deps.wecom.switchAgent(uid, body.agentId ?? null);
       return sendJson(res, 200, { ok: true });
     } catch (error) {
       if (error instanceof ModelNotMultimodalError) return sendError(res, 409, error.message, "model_not_multimodal");
@@ -993,6 +1046,7 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
         const has = (await deps.skills.list(uid)).some((s) => s.id === sid);
         if (!has) return sendError(res, 404, "技能不存在");
         deps.skills.setEnabled(uid, sid, body.enabled !== false);
+        deps.conversations.evictUserConversations(uid);
         return sendJson(res, 200, { ok: true });
       }
       if (sub === "/files" && method === "GET") {
@@ -1021,6 +1075,7 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
         // 卸载：删行 + 尽力清理镜像与包文件
         const row = (await deps.skills.list(uid)).find((s) => s.id === sid);
         await deps.skills.remove(uid, sid);
+        deps.conversations.evictUserConversations(uid);
         if (deps.skillUninstall && row) {
           if (row.imageTag) await deps.skillUninstall.docker.removeImage(row.imageTag);
           removePackageFiles(deps.skillUninstall.filesRoot, uid, sid);
@@ -1057,6 +1112,7 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
       }
       if (sub === "" && method === "DELETE") {
         await deps.mcps.remove(uid, mid);
+        deps.conversations.evictUserConversations(uid);
         return sendJson(res, 200, { ok: true });
       }
     } catch (error) {
@@ -1307,7 +1363,8 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     let at = deps.env.now();
     if (body.date !== undefined || body.time !== undefined) {
       try {
-        at = parseAt(body.date, body.time, deps.env.now());
+        const userTz = readUserTz(deps.db, uid) ?? -new Date().getTimezoneOffset();
+        at = parseAt(body.date, body.time, deps.env.now(), userTz);
       } catch (error) {
         return sendError(res, 400, String((error as Error).message));
       }
@@ -1323,7 +1380,7 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
   }
 
   if (method === "POST" && path === "/api/plans") {
-    const body = (await readBody(req)) as { title?: string; scope?: string; due?: string; ndays?: number; timesPerPeriod?: number; goalId?: string; details?: string };
+    const body = (await readBody(req)) as { title?: string; scope?: string; due?: string; ndays?: number; timesPerPeriod?: number; goalId?: string; details?: string; weekdays?: unknown };
     if (body.goalId !== undefined) return sendError(res, 400, "目标层级（方向/阶段/项目）已下线，计划都是独立待办，不收 goalId");
     const title = String(body.title ?? "").trim();
     if (title === "") return sendError(res, 400, "title 必填");
@@ -1350,6 +1407,12 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     if (details !== undefined && details.length > PLAN_DETAILS_MAX_CHARS) {
       return sendError(res, 400, `details 过长（≤${PLAN_DETAILS_MAX_CHARS} 字）`);
     }
+    let weekdays: number[] | undefined;
+    try {
+      weekdays = normalizeWeekdays(body.weekdays);
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
     const ledger = await deps.ledgerFor(uid);
     const record = await ledger.append({
       kind: "plan",
@@ -1361,6 +1424,7 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
       ...(body.ndays !== undefined ? { ndays: body.ndays } : {}),
       ...(body.timesPerPeriod !== undefined ? { timesPerPeriod: body.timesPerPeriod } : {}),
       ...(details !== undefined && details !== "" ? { details } : {}),
+      ...(weekdays !== undefined && weekdays.length > 0 ? { weekdays } : {}),
     });
     return sendJson(res, 200, { planId: (record as { planId: string }).planId, ts: record.ts });
   }

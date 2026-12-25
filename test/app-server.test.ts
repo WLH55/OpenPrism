@@ -23,7 +23,7 @@ import { SqliteSessionLog } from "../src/app/session-log";
 import type { TaskDef, TaskRunTrigger } from "../src/app/tasks";
 import { createAppServer } from "../src/app/server";
 import { open } from "../src/app/secretbox";
-import { WechatBridge } from "../src/app/wechat-bridge";
+import { WecomBridge, computeWecomSignature, encryptWecomMessage } from "../src/app/wecom";
 import { createMockLlmAdapter, type LlmAdapter } from "../src/harness/index";
 import { testDb } from "./helpers-db";
 import { sleep } from "./helpers";
@@ -36,11 +36,11 @@ let cookie: string;
 let tasks: import("../src/app/tasks").TaskStore; // 列表失败反馈断言（2026-09-30）直接种运行记录
 /** 会话装配读到的模型能力开关：本文件的图片消息用例按需翻转（模拟「模型接入」里的多模态勾选） */
 let multimodalModel = false;
-// ── 微信桥（2026-09-27）：fake iLink 注入（零网络），路由测试按需改写脚本 ──
-const wechatScript = new Map<string, unknown>();
-const wechatFetch = async (url: string): Promise<{ ok: boolean; status: number; headers: { get(): null }; json(): Promise<unknown>; text(): Promise<string> }> => {
-  const hit = [...wechatScript.entries()].find(([prefix]) => url.includes(prefix));
-  if (!hit) throw new Error(`fake iLink (server test): no script for ${url}`);
+// ── 企业微信自建应用桥（2026-12-25 Phase 1）：fake qyapi 注入（零网络） ──
+const wecomScript = new Map<string, unknown>();
+const wecomFetch = async (url: string): Promise<{ ok: boolean; status: number; headers: { get(): null }; json(): Promise<unknown>; text(): Promise<string> }> => {
+  const hit = [...wecomScript.entries()].find(([prefix]) => url.includes(prefix));
+  if (!hit) throw new Error(`fake wecom (server test): no script for ${url}`);
   const body = typeof hit[1] === "string" ? hit[1] : JSON.stringify(hit[1]);
   return { ok: true, status: 200, headers: { get: () => null }, json: async () => JSON.parse(body), text: async () => body };
 };
@@ -143,7 +143,7 @@ beforeAll(async () => {
     taskRunner: async (uidRun: string, task: TaskDef, run: TaskRunTrigger) => {
       await notifications.push(uidRun, { kind: "task_message", taskId: task.id, text: `（${run.kind}）${task.instruction}` });
     },
-    wechat: new WechatBridge({ env: { ...nodeEnv, fetch: wechatFetch }, db, masterKey, conversations, notifications }),
+    wecom: new WecomBridge({ env: { ...nodeEnv, fetch: wecomFetch }, db, masterKey, conversations }),
   };
   const server = createAppServer(serverDeps);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1206,40 +1206,83 @@ describe("静态托管与会话事件分段（2026-09-23 手机浏览器适配�
   });
 });
 
-describe("微信桥路由（2026-09-27 iLink 绑定）", () => {
-  it("401 门：未登录四个端点全拒", async () => {
-    expect((await fetch(`${baseUrl}/api/wechat/bind/qrcode`, { method: "POST" })).status).toBe(401);
-    expect((await fetch(`${baseUrl}/api/wechat/bind/status?qrcode=x`)).status).toBe(401);
-    expect((await fetch(`${baseUrl}/api/wechat/bind`)).status).toBe(401);
-    expect((await fetch(`${baseUrl}/api/wechat/bind`, { method: "DELETE" })).status).toBe(401);
+describe("企业微信插件桥路由（2026-12-25 唯一微信入口）", () => {
+  const TEST_AES_KEY = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+
+  it("401 门：未登录管理端点全拒", async () => {
+    expect((await fetch(`${baseUrl}/api/wecom/config`)).status).toBe(401);
+    expect((await fetch(`${baseUrl}/api/wecom/config`, { method: "PUT" })).status).toBe(401);
+    expect((await fetch(`${baseUrl}/api/wecom/config`, { method: "DELETE" })).status).toBe(401);
+    expect((await fetch(`${baseUrl}/api/wecom/test`, { method: "POST" })).status).toBe(401);
+    expect((await fetch(`${baseUrl}/api/wecom/agent`)).status).toBe(401);
+    expect((await fetch(`${baseUrl}/api/wecom/agent`, { method: "PUT" })).status).toBe(401);
   });
 
-  it("绑定闭环：qrcode → status(confirmed) 落库启动 → 状态 active → 解绑", async () => {
-    wechatScript.set("/ilink/bot/get_bot_qrcode", { qrcode: "qr-1", qrcode_img_content: "https://img.local/qr-1.png" });
-    wechatScript.set("/ilink/bot/get_qrcode_status", {
-      status: "confirmed",
-      bot_token: "bt-server-1",
-      ilink_bot_id: "ib-server-1",
-      ilink_user_id: "iu-server-1",
+  it("配置保存 → 回调 GET 验签解密 → 测试发送 → notifyChannel=wechat → 删除配置", async () => {
+    const me = (await (await fetch(`${baseUrl}/api/auth/me`, { headers: { cookie } })).json()) as { uid: string };
+    const init = (await (await fetch(`${baseUrl}/api/wecom/config`, { headers: { cookie } })).json()) as { configured: boolean; callbackPath: string };
+    expect(init.configured).toBe(false);
+    expect(init.callbackPath).toBe(`/api/wecom/callback/${encodeURIComponent(me.uid)}`);
+
+    // 非法 AESKey → 400
+    const badCfg = await fetch(`${baseUrl}/api/wecom/config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", cookie },
+      body: JSON.stringify({ corpId: "ww123", agentId: 1000002, secret: "sec-1", token: "tok-1", encodingAesKey: "short", allowUser: "lathan" }),
     });
-    wechatScript.set("/ilink/bot/sendmessage", { ret: 0, errcode: 0 }); // 欢迎语
+    expect(badCfg.status).toBe(400);
 
-    const qr = await fetch(`${baseUrl}/api/wechat/bind/qrcode`, { method: "POST", headers: { cookie } });
-    expect(qr.status).toBe(200);
-    expect(await qr.json()).toEqual({ qrcode: "qr-1", content: "https://img.local/qr-1.png" });
+    // 正常保存
+    const saved = await fetch(`${baseUrl}/api/wecom/config`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", cookie },
+      body: JSON.stringify({ corpId: "ww123", agentId: 1000002, secret: "sec-1", token: "tok-1", encodingAesKey: TEST_AES_KEY, allowUser: "lathan" }),
+    });
+    expect(saved.status).toBe(200);
+    const view = (await saved.json()) as { configured: boolean; enabled: boolean; hasSecret: boolean; secret?: string };
+    expect(view.configured).toBe(true);
+    expect(view.enabled).toBe(true);
+    expect(view.hasSecret).toBe(true);
+    expect(view.secret).toBeUndefined(); // 密钥不回显
 
-    expect((await fetch(`${baseUrl}/api/wechat/bind/status`, { headers: { cookie } })).status).toBe(400); // 缺 qrcode
+    // 回调 GET 验证 URL（免登录态，靠签名 + AES 解密校验）
+    const echo = encryptWecomMessage(TEST_AES_KEY, "ww123", "echo-hello");
+    const sig = computeWecomSignature("tok-1", "1700000000", "nonce-1", echo);
+    const verifyRes = await fetch(
+      `${baseUrl}/api/wecom/callback/${encodeURIComponent(me.uid)}?msg_signature=${sig}&timestamp=1700000000&nonce=nonce-1&echostr=${encodeURIComponent(echo)}`,
+    );
+    expect(verifyRes.status).toBe(200);
+    expect(await verifyRes.text()).toBe("echo-hello");
 
-    const confirmed = await fetch(`${baseUrl}/api/wechat/bind/status?qrcode=qr-1`, { headers: { cookie } });
-    expect(confirmed.status).toBe(200);
-    expect(await confirmed.json()).toEqual({ status: "confirmed" });
+    // 篡改签名 与 未配置 UID → 均返回模糊 403 "forbidden"（防 UID 枚举）；畸形编码 → 400
+    const badSig = await fetch(
+      `${baseUrl}/api/wecom/callback/${encodeURIComponent(me.uid)}?msg_signature=deadbeef&timestamp=1700000000&nonce=nonce-1&echostr=${encodeURIComponent(echo)}`,
+    );
+    expect(badSig.status).toBe(403);
+    expect(await badSig.text()).toBe("forbidden");
+    const unknownUid = await fetch(
+      `${baseUrl}/api/wecom/callback/nonexistent-user?msg_signature=deadbeef&timestamp=1700000000&nonce=nonce-1&echostr=${encodeURIComponent(echo)}`,
+    );
+    expect(unknownUid.status).toBe(403);
+    expect(await unknownUid.text()).toBe("forbidden");
+    expect((await fetch(`${baseUrl}/api/wecom/callback/%E0%A4%A`)).status).toBe(400);
 
-    const state = (await (await fetch(`${baseUrl}/api/wechat/bind`, { headers: { cookie } })).json()) as {
-      bound: boolean;
-      state: string;
-      ilinkBotId?: string;
-    };
-    expect(state).toEqual({ bound: true, state: "active", ilinkBotId: "ib-server-1" });
+    // 回调 POST 合法签名事件（免登录态，立即回空 200）
+    const evXml = encryptWecomMessage(TEST_AES_KEY, "ww123", "<xml><MsgType><![CDATA[event]]></MsgType><Event><![CDATA[enter_agent]]></Event></xml>");
+    const evSig = computeWecomSignature("tok-1", "1700000001", "nonce-2", evXml);
+    const postRes = await fetch(
+      `${baseUrl}/api/wecom/callback/${encodeURIComponent(me.uid)}?msg_signature=${evSig}&timestamp=1700000001&nonce=nonce-2`,
+      { method: "POST", headers: { "Content-Type": "text/xml" }, body: `<xml><Encrypt><![CDATA[${evXml}]]></Encrypt></xml>` },
+    );
+    expect(postRes.status).toBe(200);
+    expect(await postRes.text()).toBe("");
+
+    // 测试发送
+    wecomScript.set("/cgi-bin/gettoken", { errcode: 0, access_token: "at-1", expires_in: 7200 });
+    wecomScript.set("/cgi-bin/message/send", { errcode: 0, errmsg: "ok" });
+    const testRes = await fetch(`${baseUrl}/api/wecom/test`, { method: "POST", headers: { cookie } });
+    expect(testRes.status).toBe(200);
+    expect(await testRes.json()).toEqual({ ok: true });
 
     // 任务通知渠道：非法值 400，wechat 落库往返
     const bad = await fetch(`${baseUrl}/api/tasks`, {
@@ -1254,40 +1297,16 @@ describe("微信桥路由（2026-09-27 iLink 绑定）", () => {
     expect(ok.status).toBe(200);
     expect(((await ok.json()) as { notifyChannel?: string }).notifyChannel).toBe("wechat");
 
-    const unbind = await fetch(`${baseUrl}/api/wechat/bind`, { method: "DELETE", headers: { cookie } });
-    expect(unbind.status).toBe(200);
-    expect(await (await fetch(`${baseUrl}/api/wechat/bind`, { headers: { cookie } })).json()).toEqual({ bound: false, state: "active" });
+    // 删除配置
+    const del = await fetch(`${baseUrl}/api/wecom/config`, { method: "DELETE", headers: { cookie } });
+    expect(del.status).toBe(200);
+    const after = (await (await fetch(`${baseUrl}/api/wecom/config`, { headers: { cookie } })).json()) as { configured: boolean };
+    expect(after.configured).toBe(false);
   });
 
-  it("iLink 故障上抛 502（如二维码接口报错）", async () => {
-    wechatScript.delete("/ilink/bot/get_bot_qrcode");
-    const fail = await fetch(`${baseUrl}/api/wechat/bind/qrcode`, { method: "POST", headers: { cookie } });
-    expect(fail.status).toBe(502);
-  });
-
-  it("qrcode 归属校验：他人账号持码轮询 → 403；申请人本人正常", async () => {
-    wechatScript.set("/ilink/bot/get_bot_qrcode", { qrcode: "qr-o", qrcode_img_content: "https://img.local/o.png" });
-    wechatScript.set("/ilink/bot/get_qrcode_status", { status: "wait" });
-    const qr = await fetch(`${baseUrl}/api/wechat/bind/qrcode`, { method: "POST", headers: { cookie } });
-    expect(qr.status).toBe(200);
-
-    const reg = await fetch(`${baseUrl}/api/auth/register`, json({ username: "wx-other", password: "pass-1" }));
-    expect(reg.status).toBe(200);
-    const otherCookie = reg.headers.get("set-cookie")!.split(";")[0]!;
-
-    const hijack = await fetch(`${baseUrl}/api/wechat/bind/status?qrcode=qr-o`, { headers: { cookie: otherCookie } });
-    expect(hijack.status).toBe(403); // 把他人扫码确认的 bot 绑到自己账号——拦
-    const mine = await fetch(`${baseUrl}/api/wechat/bind/status?qrcode=qr-o`, { headers: { cookie } });
-    expect(mine.status).toBe(200);
-    expect(await mine.json()).toEqual({ status: "wait" });
-  });
-
-  it("微信对话伙伴（2026-09-28 增补）：401 门；默认 null → 切到具体 → 切回 null；非法 id 404", async () => {
-    expect((await fetch(`${baseUrl}/api/wechat/bind/agent`)).status).toBe(401);
-    expect((await fetch(`${baseUrl}/api/wechat/bind/agent`, { ...json({ agentId: null }), headers: { "Content-Type": "application/json" } })).status).toBe(401);
-
-    const initial = (await (await fetch(`${baseUrl}/api/wechat/bind/agent`, { headers: { cookie } })).json()) as { agentId: string | null };
-    expect(initial.agentId).toBeNull(); // 会话未建/未绑定 = 默认助手
+  it("微信对话伙伴：默认 null → 切到具体 → 切回 null；非法 id 404", async () => {
+    const initial = (await (await fetch(`${baseUrl}/api/wecom/agent`, { headers: { cookie } })).json()) as { agentId: string | null };
+    expect(initial.agentId).toBeNull();
 
     const created = (await (await fetch(`${baseUrl}/api/agents`, {
       ...json({ name: "教练", persona: "# 教练\n盯训练。" }),
@@ -1295,13 +1314,13 @@ describe("微信桥路由（2026-09-27 iLink 绑定）", () => {
     })).json()) as { id: string };
 
     const put = (agentId: string | null) =>
-      fetch(`${baseUrl}/api/wechat/bind/agent`, { ...json({ agentId }), method: "PUT", headers: { "Content-Type": "application/json", cookie } });
+      fetch(`${baseUrl}/api/wecom/agent`, { ...json({ agentId }), method: "PUT", headers: { "Content-Type": "application/json", cookie } });
 
     expect((await put(created.id)).status).toBe(200);
-    expect(((await (await fetch(`${baseUrl}/api/wechat/bind/agent`, { headers: { cookie } })).json()) as { agentId: string | null }).agentId).toBe(created.id);
+    expect(((await (await fetch(`${baseUrl}/api/wecom/agent`, { headers: { cookie } })).json()) as { agentId: string | null }).agentId).toBe(created.id);
 
     expect((await put(null)).status).toBe(200);
-    expect(((await (await fetch(`${baseUrl}/api/wechat/bind/agent`, { headers: { cookie } })).json()) as { agentId: string | null }).agentId).toBeNull();
+    expect(((await (await fetch(`${baseUrl}/api/wecom/agent`, { headers: { cookie } })).json()) as { agentId: string | null }).agentId).toBeNull();
 
     expect((await put("aid-nope")).status).toBe(404);
   });

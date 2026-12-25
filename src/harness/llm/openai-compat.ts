@@ -16,13 +16,16 @@ export interface OpenAICompatConfig {
   extraHeaders?: Record<string, string>;
 }
 
-type WireContentPart = { type: "text"; text: string } | { type: "image_url"; image_url: { url: string } };
+type WireContentPart =
+  | { type: "text"; text: string; cache_control?: { type: "ephemeral" } }
+  | { type: "image_url"; image_url: { url: string } };
 
 interface WireMessage {
   role: string;
   content?: string | WireContentPart[];
   tool_calls?: { id: string; type: "function"; function: { name: string; arguments: string } }[];
   tool_call_id?: string;
+  reasoning_content?: string;
 }
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -53,10 +56,29 @@ function toWireUserContent(message: Message): string | WireContentPart[] {
   return parts;
 }
 
-function toWireMessages(request: LlmRequest): WireMessage[] {
+function toWireMessages(
+  request: LlmRequest,
+  opts: { echoReasoning: boolean; explicitCache: boolean },
+): WireMessage[] {
   const out: WireMessage[] = [];
-  if (request.system) out.push({ role: "system", content: request.system });
-  for (const message of request.messages) {
+  if (request.system) {
+    out.push({
+      role: "system",
+      content: opts.explicitCache
+        ? [{ type: "text", text: request.system, cache_control: { type: "ephemeral" } }]
+        : request.system,
+    });
+  }
+  // 同 Turn 工具循环思维链回传起点（最后一个 user 消息之后）
+  let lastUserIdx = -1;
+  for (let i = request.messages.length - 1; i >= 0; i--) {
+    if (request.messages[i]!.role === "user") {
+      lastUserIdx = i;
+      break;
+    }
+  }
+  for (let i = 0; i < request.messages.length; i++) {
+    const message = request.messages[i]!;
     if (message.role === "user") {
       out.push({ role: "user", content: toWireUserContent(message) });
     } else if (message.role === "assistant") {
@@ -66,12 +88,38 @@ function toWireMessages(request: LlmRequest): WireMessage[] {
         wire.tool_calls = calls.map((call) => ({
           id: call.id,
           type: "function",
-          function: { name: call.name, arguments: JSON.stringify(call.arguments ?? {}) },
+          function: {
+            name: call.name,
+            arguments: call.parseError !== undefined ? (call.rawArguments ?? "{}") : JSON.stringify(call.arguments ?? {}),
+          },
         }));
+        if (opts.echoReasoning && i > lastUserIdx && message.reasoning) {
+          wire.reasoning_content = message.reasoning;
+        }
       }
       out.push(wire);
     } else {
       out.push({ role: "tool", tool_call_id: message.callId, content: flattenText(message) });
+    }
+  }
+  // Anthropic / OpenRouter 显式缓存断点：从倒数第二条向前跳过 tool 消息，定位最近一条非空 text 部件打 ephemeral
+  if (opts.explicitCache && out.length >= 2) {
+    for (let i = out.length - 2; i >= 0; i--) {
+      const target = out[i]!;
+      if (target.role === "tool") continue;
+      if (typeof target.content === "string" && target.content !== "") {
+        target.content = [{ type: "text", text: target.content, cache_control: { type: "ephemeral" } }];
+        break;
+      }
+      if (Array.isArray(target.content)) {
+        const textPart = [...target.content]
+          .reverse()
+          .find((p): p is { type: "text"; text: string; cache_control?: { type: "ephemeral" } } => p.type === "text" && typeof p.text === "string" && p.text !== "");
+        if (textPart) {
+          textPart.cache_control = { type: "ephemeral" };
+          break;
+        }
+      }
     }
   }
   return out;
@@ -79,25 +127,72 @@ function toWireMessages(request: LlmRequest): WireMessage[] {
 
 function normalizeUsage(raw: any): Usage | undefined {
   if (!raw || typeof raw !== "object") return undefined;
-  const prompt = typeof raw.prompt_tokens === "number" ? raw.prompt_tokens : 0;
-  const completion = typeof raw.completion_tokens === "number" ? raw.completion_tokens : 0;
   const hit =
     typeof raw.prompt_cache_hit_tokens === "number"
       ? raw.prompt_cache_hit_tokens
       : typeof raw.prompt_tokens_details?.cached_tokens === "number"
         ? raw.prompt_tokens_details.cached_tokens
+        : typeof raw.cache_read_input_tokens === "number"
+          ? raw.cache_read_input_tokens
+          : 0;
+  const write =
+    typeof raw.prompt_cache_write_tokens === "number"
+      ? raw.prompt_cache_write_tokens
+      : typeof raw.prompt_tokens_details?.cache_write_tokens === "number"
+        ? raw.prompt_tokens_details.cache_write_tokens
+        : typeof raw.cache_creation_input_tokens === "number"
+          ? raw.cache_creation_input_tokens
+          : undefined;
+  const prompt =
+    typeof raw.prompt_tokens === "number"
+      ? raw.prompt_tokens
+      : typeof raw.input_tokens === "number"
+        ? raw.input_tokens + hit + (write ?? 0)
         : 0;
-  const write = typeof raw.prompt_cache_write_tokens === "number" ? raw.prompt_cache_write_tokens : undefined;
+  const completion =
+    typeof raw.completion_tokens === "number"
+      ? raw.completion_tokens
+      : typeof raw.output_tokens === "number"
+        ? raw.output_tokens
+        : 0;
   return { input: prompt, output: completion, cacheRead: hit, ...(write !== undefined ? { cacheWrite: write } : {}) };
 }
 
-function parseArgumentsString(raw: string | undefined): unknown {
-  if (!raw) return {};
+function hostnameOf(baseURL: string): string {
   try {
-    return JSON.parse(raw);
+    return new URL(baseURL).hostname.toLowerCase();
   } catch {
-    return {}; // 解析失败喂空对象给校验，延续旧 loop.ts 的容错
+    return "";
   }
+}
+
+function parseArgumentsString(raw: unknown): { arguments: unknown; parseError?: string; rawArguments?: string } {
+  if (raw === undefined || raw === null) return { arguments: {} };
+  if (typeof raw !== "string") return { arguments: raw };
+  if (raw.trim() === "") return { arguments: {} };
+  try {
+    return { arguments: JSON.parse(raw) };
+  } catch (error) {
+    // 独立元字段透传解析失败供管线返回 TOOL_ARGS_PARSE_ERROR，不混入 arguments（2026-12-25 Phase 3）
+    return {
+      arguments: {},
+      parseError: String((error as Error)?.message ?? error),
+      rawArguments: raw.slice(0, 500),
+    };
+  }
+}
+
+function uniqueToolCallId(preferred: string, idx: number, used: Set<string>): string {
+  const base = preferred || `call-${idx}`;
+  if (!used.has(base)) {
+    used.add(base);
+    return base;
+  }
+  let suffix = 1;
+  while (used.has(`${base}-${suffix}`)) suffix += 1;
+  const candidate = `${base}-${suffix}`;
+  used.add(candidate);
+  return candidate;
 }
 
 function assembleAssistant(text: string, toolCalls: ToolCallBlock[], reasoning = ""): AssistantMessage {
@@ -195,15 +290,26 @@ export function createOpenAICompatAdapter(env: PlatformEnv, config: OpenAICompat
         else callerSignal.addEventListener("abort", onCallerAbort);
       }
       try {
+        const host = hostnameOf(config.baseURL);
+        const explicitCache = /(^|\.)(openrouter\.ai|anthropic\.com)$/.test(host) && /claude/i.test(request.model);
+        const echoReasoning =
+          zaiCoding ||
+          /(^|\.)deepseek\.com$/.test(host) ||
+          (/deepseek/i.test(request.model) && /(^|\.)(openrouter\.ai|siliconflow\.cn)$/.test(host));
         const body: Record<string, any> = {
           model: request.model,
-          messages: toWireMessages(request),
+          messages: toWireMessages(request, { echoReasoning, explicitCache }),
         };
         if (request.tools && request.tools.length > 0) {
-          body.tools = request.tools.map((tool) => ({
+          body.tools = request.tools.map((tool, idx) => ({
             type: "function",
             function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+            ...(explicitCache && idx === request.tools!.length - 1 ? { cache_control: { type: "ephemeral" } } : {}),
           }));
+          if (request.toolChoice !== undefined) body.tool_choice = request.toolChoice;
+        }
+        if (/(^|\.)openai\.com$/.test(host) && request.promptCacheKey) {
+          body.prompt_cache_key = request.promptCacheKey;
         }
         if (request.maxTokens !== undefined) body.max_tokens = request.maxTokens;
         if (zaiCoding) {
@@ -256,12 +362,19 @@ function parseNonStream(json: any): LlmResponse {
       : typeof message.reasoning === "string"
         ? message.reasoning
         : "";
-  const toolCalls: ToolCallBlock[] = (message.tool_calls ?? []).map((call: any, index: number) => ({
-    type: "tool_call" as const,
-    id: typeof call?.id === "string" ? call.id : `call-${index}`,
-    name: String(call?.function?.name ?? ""),
-    arguments: parseArgumentsString(call?.function?.arguments),
-  }));
+  const usedIds = new Set<string>();
+  const toolCalls: ToolCallBlock[] = [];
+  for (const [index, call] of ((message.tool_calls ?? []) as any[]).entries()) {
+    const name = String(call?.function?.name ?? "").trim();
+    if (name === "") continue;
+    const parsed = parseArgumentsString(call?.function?.arguments);
+    toolCalls.push({
+      type: "tool_call" as const,
+      id: uniqueToolCallId(typeof call?.id === "string" ? call.id : "", index, usedIds),
+      name,
+      ...parsed,
+    });
+  }
   if (!text && toolCalls.length === 0) {
     throw llmFailure("EMPTY_RESPONSE", "completion finished with no content");
   }
@@ -287,6 +400,7 @@ async function readStream(
   let finishReason: string | undefined;
   let usage: Usage | undefined;
   const toolAcc = new Map<number, { id: string; name: string; args: string }>();
+  let lastToolIndex: number | undefined;
   let sawDone = false;
 
   const handleLine = (line: string) => {
@@ -324,10 +438,27 @@ async function readStream(
       }
       if (Array.isArray(delta.tool_calls)) {
         for (const call of delta.tool_calls as any[]) {
-          const index = typeof call.index === "number" ? call.index : 0;
+          let index: number;
+          if (typeof call.index === "number") {
+            index = call.index;
+          } else if (typeof call.id === "string" && call.id) {
+            const existingEntry = [...toolAcc.entries()].find(([, v]) => v.id === call.id);
+            index = existingEntry ? existingEntry[0] : Math.max(-1, ...toolAcc.keys()) + 1;
+          } else {
+            index = lastToolIndex ?? 0;
+          }
+          lastToolIndex = index;
           const current = toolAcc.get(index) ?? { id: "", name: "", args: "" };
           if (typeof call.id === "string" && call.id) current.id = call.id;
-          if (typeof call.function?.name === "string" && call.function.name) current.name += call.function.name;
+          if (typeof call.function?.name === "string" && call.function.name) {
+            const chunkName: string = call.function.name;
+            // 防部分厂商重复下发完整函数名导致 name+name 拼接（避免吞掉单字符合法分片）
+            if (current.name !== "" && chunkName.length > 1 && (chunkName === current.name || (current.args === "" && chunkName.startsWith(current.name)))) {
+              current.name = chunkName;
+            } else {
+              current.name += chunkName;
+            }
+          }
           if (typeof call.function?.arguments === "string" && call.function.arguments) {
             current.args += call.function.arguments;
           }
@@ -396,14 +527,22 @@ async function readStream(
     if (watchdogTimer !== undefined) clearTimeout(watchdogTimer);
   }
 
-  const toolCalls: ToolCallBlock[] = [...toolAcc.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([, acc]) => ({
+  const usedIds = new Set<string>();
+  const toolCalls: ToolCallBlock[] = [];
+  for (const [idx, acc] of [...toolAcc.entries()].sort((a, b) => a[0] - b[0])) {
+    const name = acc.name.trim();
+    if (name === "") continue;
+    const parsed = parseArgumentsString(acc.args);
+    if (!sawDone && finishReason === undefined && parsed.parseError !== undefined) {
+      throw llmFailure("TRANSPORT", `stream ended prematurely with incomplete tool call "${name}"`);
+    }
+    toolCalls.push({
       type: "tool_call" as const,
-      id: acc.id || `call-${acc.name}`,
-      name: acc.name,
-      arguments: parseArgumentsString(acc.args),
-    }));
+      id: uniqueToolCallId(acc.id, idx, usedIds),
+      name,
+      ...parsed,
+    });
+  }
 
   if (!text && toolCalls.length === 0) {
     throw llmFailure("EMPTY_RESPONSE", "stream finished with no content");

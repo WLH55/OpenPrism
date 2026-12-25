@@ -206,41 +206,25 @@ describe("extractOnce：三 surface 检测 + 决策落库", () => {
     expect(memory.listItems("u1").length).toBe(0); // 但什么也没写
   });
 
-  it("ledger 段：seq 水位线（含 void 行渲染）；tasks 段：指纹变化触发", async () => {
+  it("账本与定时任务已切断记忆提取（2026-12-25 Phase 2）：不消耗模型调用，仅从真实对话提取", async () => {
     const db = testDb();
     const memory = makeStore(db);
     const ins = db.prepare(
       "INSERT INTO ledger_entries (uid, seq, kind, ts, source, category, note, value, unit, time) VALUES (?, ?, ?, ?, 'ui', ?, ?, ?, ?, ?)",
     );
-    ins.run("u1", 0, "event", 999, "餐饮", "早餐", 12, "¥", 999); // 首笔 seq=0：水位线起点必须包含（cursor??0 会永久漏掉它）
+    ins.run("u1", 0, "event", 999, "餐饮", "早餐", 12, "¥", 999);
     ins.run("u1", 1, "event", 1000, "餐饮", "午餐", 28, "¥", 1000);
-    ins.run("u1", 2, "event", 1001, "餐饮", "晚餐", 35, "¥", 1001);
     db.prepare("INSERT INTO tasks (id, uid, title, instruction, trigger_json, enabled, tz_offset_minutes, created_ts) VALUES ('t1', 'u1', '喝水提醒', '提醒我喝水', '{}', 1, 0, 1)").run();
 
-    const requests: LlmRequest[] = [];
+    let called = 0;
     const mock = createMockLlmAdapter([
-      { kind: "fn", fn: async (req) => { requests.push(req); return { message: { role: "assistant" as const, content: [{ type: "text" as const, text: '{"memories":[]}' }] }, finishReason: "stop" as string }; } },
-      { kind: "fn", fn: async (req) => { requests.push(req); return { message: { role: "assistant" as const, content: [{ type: "text" as const, text: '{"memories":[]}' }] }, finishReason: "stop" as string }; } },
+      { kind: "fn", fn: async () => { called += 1; return { message: { role: "assistant" as const, content: [{ type: "text" as const, text: '{"memories":[]}' }] }, finishReason: "stop" as string }; } },
     ]);
     const extractor = new MemoryExtractor({ db, now: () => clock, memory, adapterFor: async () => ({ adapter: mock.adapter, model: "m" }) });
     const summary = await extractor.extractOnce("u1", mock.adapter, "m");
-    expect(summary.segments).toBeGreaterThanOrEqual(2); // ledger + tasks
-    const ledgerPrompt = requests[0] ? [requests[0]!.system, JSON.stringify(requests[0]!.messages)].join("\n") : "";
-    expect(ledgerPrompt).toContain("午餐");
-    expect(ledgerPrompt).toContain("生活账本");
-    expect(memory.metaRow("u1").ledgerCursor).toBe(2);
-    expect(memory.metaRow("u1").tasksFingerprint).toBeDefined();
-
-    // void 行也要渲染（作废是记忆事件）
-    db.prepare("INSERT INTO ledger_entries (uid, seq, kind, ts, source, target_seq, reason) VALUES ('u1', 3, 'void', 1002, 'ui', 0, '记错了')").run();
-    requests.length = 0;
-    const mock2 = createMockLlmAdapter([
-      { kind: "fn", fn: async (req) => { requests.push(req); return { message: { role: "assistant" as const, content: [{ type: "text" as const, text: '{"memories":[]}' }] }, finishReason: "stop" as string }; } },
-    ]);
-    const extractor2 = new MemoryExtractor({ db, now: () => clock, memory, adapterFor: async () => ({ adapter: mock2.adapter, model: "m" }) });
-    await extractor2.extractOnce("u1", mock2.adapter, "m");
-    const voidPrompt = requests[0] ? JSON.stringify(requests[0]!.messages) : "";
-    expect(voidPrompt).toContain("作废");
+    expect(summary.segments).toBe(0);
+    expect(summary.skipped).toBe("no_new_input");
+    expect(called).toBe(0);
   });
 
   it("墓碑主题进提取 prompt", async () => {
@@ -525,7 +509,7 @@ describe("主题计数与语义候选（2026-09-18）", () => {
           return {
             message: {
               role: "assistant" as const,
-              content: [{ type: "text" as const, text: '{"memories":[{"action":"update","target":0,"kind":"fact","topic":"出行","content":"用户坐高铁只买靠窗座位","importance":3,"source":1,"expires_at":null},{"action":"delete","target":1}]}' }],
+              content: [{ type: "text" as const, text: '{"memories":[{"action":"update","target":0,"kind":"fact","topic":"出行","content":"用户坐高铁只买靠窗座位","importance":3,"source":1,"expires_at":null},{"action":"delete","target":1,"source":1}]}' }],
             },
             finishReason: "stop" as string,
           };
@@ -542,5 +526,33 @@ describe("主题计数与语义候选（2026-09-18）", () => {
     expect(interest).toHaveLength(1);
     expect(interest[0]!.status).toBe("active");
     expect(interest[0]!.supersededBy).toBeUndefined();
+  });
+
+  it("chatSegments 前文筛选用 id < firstEid；单段提取失败 break 不跳过失败段（2026-12-25 Phase 1）", async () => {
+    const db = testDb();
+    const memory = makeStore(db);
+    // 同会话跨 1h 静默切为两段（seq 单调递增）
+    seedChat(db, "u1", "c-order", [
+      { role: "user", text: "早先的问题", ts: 1000 },
+      { role: "assistant", text: "早先的回答", ts: 1100 },
+      { role: "user", text: "后来的追问", ts: 10_000_000 },
+    ]);
+
+    // 模拟段 1 失败 → break 停止处理后续段，且 cursor 不越过段 1
+    let attempts = 0;
+    const mockFail = createMockLlmAdapter([
+      {
+        kind: "fn",
+        fn: async () => {
+          attempts += 1;
+          throw new Error("boom");
+        },
+      },
+    ]);
+    const ex = new MemoryExtractor({ db, now: () => 12_000_000, memory, adapterFor: async () => ({ adapter: mockFail.adapter, model: "m" }) });
+    const s1 = await ex.extractOnce("u1", mockFail.adapter, "m");
+    expect(s1.cursorAdvanced).toBe(false);
+    expect(attempts).toBe(1);
+    expect(memory.metaRow("u1").extractCursor ?? 0).toBe(0);
   });
 });

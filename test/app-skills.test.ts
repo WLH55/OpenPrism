@@ -84,7 +84,7 @@ describe("skillCatalogPrompt / load_skill", () => {
     const value = (await tool.execute({ name: "健身复盘" }, ctx)) as { body: string };
     expect(value.body).toContain("健身复盘框架");
     await expect(tool.execute({ name: "不存在" }, ctx)).rejects.toThrow();
-    expect(tool.isConcurrencySafe?.({})).toBeFalsy();
+    expect(tool.isConcurrencySafe?.({})).toBe(true);
   });
 });
 
@@ -249,7 +249,7 @@ describe("L3 捆绑文件读取", () => {
     await expect(tool.execute({ skill_name: "压缩图片", path: "../escape" }, ctx)).rejects.toThrow(/路径/);
     await expect(tool.execute({ skill_name: "压缩图片", path: "/etc/passwd" }, ctx)).rejects.toThrow(/路径/);
     await expect(tool.execute({ skill_name: "压缩图片", path: "nope.txt" }, ctx)).rejects.toThrow(/不在/);
-    expect(tool.isConcurrencySafe?.({})).toBeFalsy();
+    expect(tool.isConcurrencySafe?.({})).toBe(true);
   });
 
   it("绑定裁决（2026-10-21）：未绑定到当前伙伴的 ready 技能，load_skill / read_skill_file 都拒绝", async () => {

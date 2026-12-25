@@ -9,11 +9,13 @@ import {
   type CompactDeps,
 } from "../src/harness/context/compact";
 import {
+  calibratedRequestTokens,
   IMAGE_HEURISTIC_TOKENS,
   heuristicMessageTokens,
   heuristicRequestTokens,
   heuristicTextTokens,
 } from "../src/harness/context/meter";
+import { effectiveCompactionThreshold } from "../src/harness/context/compact";
 import { createAgent } from "../src/harness/core/agent";
 import type { ToolDefinition } from "../src/harness/tools/registry";
 import { llmFailure } from "../src/harness/llm/errors";
@@ -50,28 +52,67 @@ function depsOf(log: InMemorySessionLog, script: MockScriptStep[], contextWindow
 
 async function seedConversation(log: InMemorySessionLog): Promise<void> {
   await log.append({ type: "turn/start", turn: 1 });
-  await log.append({ type: "user/message", channel: "followup", message: user("第一个问题") });
-  await log.append({ type: "assistant/message", message: { role: "assistant", content: [{ type: "text", text: "第一个回答" }] } });
+  await log.append({ type: "user/message", channel: "followup", message: user(`第一个问题：${"详".repeat(60)}`) });
+  await log.append({ type: "assistant/message", message: { role: "assistant", content: [{ type: "text", text: `第一个回答：${"答".repeat(60)}` }] } });
   await log.append({ type: "turn/start", turn: 2 });
   await log.append({ type: "user/message", channel: "followup", message: user("第二个问题") });
 }
 
-describe("启发式计量", () => {
-  it("chars/4 + 每内容块 4 + 每消息 role 4；请求级含 system 与工具表", () => {
-    expect(heuristicTextTokens("abcd")).toBe(1);
-    expect(heuristicTextTokens("abc")).toBe(1);
-    expect(heuristicTextTokens("abcde")).toBe(2);
-    expect(heuristicMessageTokens(user("abcd"))).toBe(4 + 4 + 1);
-    expect(heuristicRequestTokens("abcd", [], [user("abcd")])).toBe(1 + 9);
+describe("启发式计量与日志校准轨", () => {
+  it("CJK 1.0 / 非 CJK 0.3 加权 + 每内容块 4 + 每消息 role 4；请求级含 system、工具 wire 包装与 maxTokens", () => {
+    expect(heuristicTextTokens("abcd")).toBe(2); // ceil(1.2)
+    expect(heuristicTextTokens("abc")).toBe(1); // ceil(0.9)
+    expect(heuristicTextTokens("abcde")).toBe(2); // ceil(1.5)
+    expect(heuristicTextTokens("中文测试")).toBe(4);
+    expect(heuristicMessageTokens(user("abcd"))).toBe(4 + 4 + 2);
+    expect(heuristicRequestTokens("abcd", [], [user("abcd")])).toBe(2 + 10);
+    expect(heuristicRequestTokens("abcd", [], [user("abcd")], 100)).toBe(112);
     const tools = [{ name: "t", description: "d", parameters: { type: "object" } }];
-    expect(heuristicRequestTokens("", tools, [])).toBe(heuristicTextTokens(JSON.stringify(tools)));
+    expect(heuristicRequestTokens("", tools, [])).toBe(heuristicTextTokens(JSON.stringify(tools)) + 24);
   });
 
-  it("图片按单图固定视觉开销计（与 base64 长度无关）；文本附件按正文长度计", () => {
+  it("图片按单图固定视觉开销计（与 base64 长度无关）；文本附件含包装标题；tool_call 含 name/id", () => {
     const image: UserMessage = { role: "user", content: [{ type: "image", mediaType: "image/webp", data: "A".repeat(400_000) }] };
     expect(heuristicMessageTokens(image)).toBe(4 + 4 + IMAGE_HEURISTIC_TOKENS);
     const file: UserMessage = { role: "user", content: [{ type: "file", name: "a.txt", mediaType: "text/plain", text: "abcd" }] };
-    expect(heuristicMessageTokens(file)).toBe(4 + 4 + 1);
+    expect(heuristicMessageTokens(file)).toBe(4 + 4 + heuristicTextTokens("【附件 a.txt】\n") + heuristicTextTokens("abcd"));
+    const call: AssistantMessage = { role: "assistant", content: [{ type: "tool_call", id: "call_123", name: "query_ledger", arguments: { a: 1 } }] };
+    expect(heuristicMessageTokens(call)).toBe(
+      4 + 4 + heuristicTextTokens("query_ledger") + heuristicTextTokens("call_123") + heuristicTextTokens('{"a":1}'),
+    );
+  });
+
+  it("calibratedRequestTokens：锚定最近 usage.input，叠加后续增量与 maxTokens；其后有 compaction/summary 则退回启发式", () => {
+    const events: import("../src/harness/session/events").SessionEvent[] = [
+      { seq: 0, ts: 0, type: "user/message", channel: "followup", message: user("旧消息") },
+      { seq: 1, ts: 1, type: "assistant/message", message: { role: "assistant", content: [{ type: "text", text: "旧回复" }] }, usage: { input: 5000, output: 120, cacheRead: 0 } },
+      { seq: 2, ts: 2, type: "user/message", channel: "followup", message: user("中文问题") },
+    ];
+    const calibrated = calibratedRequestTokens(events, "S", [], [], 256);
+    expect(calibrated).toBe(5120 + heuristicMessageTokens(user("中文问题")) + 256);
+
+    const afterCompact: import("../src/harness/session/events").SessionEvent[] = [
+      ...events,
+      { seq: 3, ts: 3, type: "compaction/summary", shadowed: [0, 1], summary: "s", generation: 1 },
+    ];
+    expect(calibratedRequestTokens(afterCompact, "S", [], [user("中文问题")], 256)).toBe(
+      heuristicRequestTokens("S", [], [user("中文问题")], 256),
+    );
+
+    // 滑窗 maxRecentTurns 启用时退回全量启发式
+    expect(calibratedRequestTokens(events, "S", [], [user("中文问题")], 256, DEFAULT_PRUNE, 3)).toBe(
+      heuristicRequestTokens("S", [], [user("中文问题")], 256),
+    );
+
+    // 新回合 context 替换旧回合 context（不叠加）+ 超长 tool/result 先裁剪后计量
+    const multiTurn: import("../src/harness/session/events").SessionEvent[] = [
+      { seq: 0, ts: 0, type: "user/message", channel: "followup", message: user("旧问题"), context: "旧上下文记忆内容".repeat(5) },
+      { seq: 1, ts: 1, type: "assistant/message", message: { role: "assistant", content: [{ type: "text", text: "旧回复" }] }, usage: { input: 5000, output: 100, cacheRead: 0 } },
+      { seq: 2, ts: 2, type: "user/message", channel: "followup", message: user("新问题"), context: "新上下文记忆内容".repeat(5) },
+      { seq: 3, ts: 3, type: "tool/result", id: "c1", isError: false, content: [{ type: "text", text: "长".repeat(20_000) }] },
+    ];
+    const calMulti = calibratedRequestTokens(multiTurn, "S", [], [], 0);
+    expect(calMulti).toBeLessThan(12_000); // 裁剪后约 ~5170 + ~5200 ≈ 10370，远低于未裁剪的 25100+
   });
 });
 
@@ -228,13 +269,13 @@ describe("agent 集成：压力与溢出", () => {
       env: fakeEnv(),
       sessionLog: log,
       adapter: mock.adapter,
-      model: { provider: "p", model: "m", contextWindow: 64 },
+      model: { provider: "p", model: "m", contextWindow: 120 },
       systemPrompt: () => "S",
       tools: [echoTool],
     });
-    agent.followup("x".repeat(200)); // 启发式 ≈58 tokens ≥ 0.8×64；单轮历史无轮切点 → 压缩告警不阻塞
+    agent.followup("x".repeat(300)); // 启发式 ≈98 tokens ≥ 0.8×120；单轮历史无轮切点 → 压缩告警不阻塞
     await agent.whenIdle();
-    agent.followup("y".repeat(200)); // 两轮历史 → 压缩成功，重建请求
+    agent.followup("y".repeat(300)); // 两轮历史 → 压缩成功，重建请求
     await agent.whenIdle();
 
     const summaryEvent = log.readAll().find((event) => event.type === "compaction/summary");
@@ -251,7 +292,7 @@ describe("agent 集成：压力与溢出", () => {
   it("溢出路由：CONTEXT_WINDOW_EXCEEDED → 强制压缩（retain=0）→ 代数前进 → 重试一次成功", async () => {
     const log = new InMemorySessionLog(() => 0);
     const mock = createMockLlmAdapter([
-      { kind: "text", text: "一" }, // turn1 正常
+      { kind: "text", text: "第一回合详细回复".repeat(10) }, // turn1 正常（体量大于摘要+回读标注）
       { kind: "failure", failure: llmFailure("CONTEXT_WINDOW_EXCEEDED", "maximum context length exceeded", { status: 400 }) },
       { kind: "text", text: "概要" }, // 压缩摘要请求
       { kind: "text", text: "好了" }, // 溢出重试
@@ -263,7 +304,7 @@ describe("agent 集成：压力与溢出", () => {
       model: { provider: "p", model: "m" },
       systemPrompt: () => "S",
     });
-    agent.followup("一");
+    agent.followup("第一回合详细问题".repeat(10));
     await agent.whenIdle();
     agent.followup("二");
     await agent.whenIdle();
@@ -282,6 +323,103 @@ describe("agent 集成：压力与溢出", () => {
     );
     // 摘要请求复用会话前缀（同 system + 被压区间消息）
     expect(mock.requests[2]!.system).toBe("S");
+    expect(mock.requests[2]!.toolChoice).toBeUndefined(); // tools=[] 时 wire 层不传，此处验证摘要未损坏前缀
+  });
+
+  it("effectiveCompactionThreshold 与连续压缩失败熔断（maxConsecutiveCompactionFailures）", async () => {
+    expect(effectiveCompactionThreshold({ ...DEFAULT_COMPACTION, contextWindow: 200_000, thresholdRatio: 0.8, workingBudgetTokens: 28_000 })).toBe(28_000);
+    expect(effectiveCompactionThreshold({ ...DEFAULT_COMPACTION, contextWindow: 16_000, thresholdRatio: 0.8, workingBudgetTokens: 28_000 })).toBe(12_800);
+
+    const failLog = new InMemorySessionLog(() => 0);
+    const failMock = createMockLlmAdapter([
+      // turn1: 阈值触发但单轮无切点 → 失败#1（不发摘要请求），随后 turn1 正常回复
+      { kind: "text", text: "一".repeat(80) },
+      // turn2: 阈值触发 → 发摘要请求，非重试错误 AUTH → 失败#2（达熔断阈=2），turn2 正常回复
+      { kind: "failure", failure: llmFailure("AUTH", "unauthorized") },
+      { kind: "text", text: "t2" },
+      // turn3: 已熔断 → 跳过自动压缩，直接回复 t3
+      { kind: "text", text: "t3" },
+    ]);
+    const agent = createAgent({
+      env: fakeEnv(),
+      sessionLog: failLog,
+      adapter: failMock.adapter,
+      model: { provider: "p", model: "m", contextWindow: 100 },
+      systemPrompt: () => "S",
+      compaction: { maxConsecutiveCompactionFailures: 2 },
+    });
+    agent.followup("一".repeat(80));
+    await agent.whenIdle();
+    agent.followup("二");
+    await agent.whenIdle();
+    agent.followup("三");
+    await agent.whenIdle();
+    const reasons = failLog.readAll().filter((e) => e.type === "turn/end").map((e) => (e as { reason: string }).reason);
+    expect(reasons).toEqual(["completed", "completed", "completed"]);
+    expect(failMock.requests).toHaveLength(4); // turn1(1) + turn2 摘要失败(1) + turn2(1) + turn3(1)
+  });
+
+  it("分块滚动摘要：超长区间按安全预算分块顺序压缩，根除二次溢出", async () => {
+    const log = new InMemorySessionLog(() => 0);
+    await log.append({ type: "turn/start", turn: 1 });
+    for (let i = 0; i < 6; i++) {
+      await log.append({ type: "user/message", channel: "followup", message: user(`第${i}段` + "中".repeat(400)) });
+      await log.append({ type: "assistant/message", message: { role: "assistant", content: [{ type: "text", text: "回".repeat(400) }] } });
+    }
+    await log.append({ type: "turn/start", turn: 2 });
+    await log.append({ type: "user/message", channel: "followup", message: user("最新问题") });
+    const mock = createMockLlmAdapter([
+      { kind: "text", text: "摘要片1" },
+      { kind: "text", text: "摘要片2" },
+      { kind: "text", text: "摘要片3" },
+      { kind: "text", text: "摘要片4" },
+      { kind: "text", text: "摘要片5" },
+      { kind: "text", text: "摘要片6" },
+    ]);
+    const deps = depsOf(log, [], 2500);
+    deps.adapter = mock.adapter;
+    const result = await compactConversation(deps, { force: true, retainTokens: 0 });
+    expect(result.changed).toBe(true);
+    expect(mock.requests.length).toBeGreaterThanOrEqual(2);
+    expect(JSON.stringify(mock.requests[1]!.messages)).toContain("前段已压缩摘要");
+  });
+
+  it("大窗 200K + workingBudgetTokens 28K：retainTokens 自动收敛不触发 nothing compressible", async () => {
+    const log = new InMemorySessionLog(() => 0);
+    for (let t = 1; t <= 4; t++) {
+      await log.append({ type: "turn/start", turn: t });
+      await log.append({ type: "user/message", channel: "followup", message: user(`第${t}轮` + "字".repeat(4000)) });
+      await log.append({ type: "assistant/message", message: { role: "assistant", content: [{ type: "text", text: "回".repeat(4000) }] } });
+    }
+    const mock = createMockLlmAdapter([{ kind: "text", text: "# 紧凑摘要" }]);
+    const result = await compactConversation({
+      sessionLog: log,
+      adapter: mock.adapter,
+      model: { provider: "p", model: "m" },
+      system: "S",
+      tools: [],
+      config: { ...DEFAULT_COMPACTION, contextWindow: 200_000, retainRatio: 0.16, workingBudgetTokens: 28_000 },
+    });
+    expect(result.changed).toBe(true);
+    expect(result.generation).toBe(1);
+  });
+
+  it("溢出兜底与分块滚动摘要不拆散 tool_call/tool_result 原子组（铁律 3）", async () => {
+    const log = new InMemorySessionLog(() => 0);
+    await log.append({ type: "turn/start", turn: 1 });
+    await log.append({ type: "user/message", channel: "followup", message: user("问题" + "长".repeat(120)) });
+    await log.append({ type: "assistant/message", message: { role: "assistant", content: [{ type: "tool_call", id: "c1", name: "t", arguments: {} }] } });
+    await log.append({ type: "tool/result", id: "c1", isError: false, content: [{ type: "text", text: "工具结果" + "详".repeat(40) }] });
+    const mock = createMockLlmAdapter([{ kind: "text", text: "# 摘要" }]);
+    const result = await compactConversation(
+      { sessionLog: log, adapter: mock.adapter, model: { provider: "p", model: "m" }, system: "S", tools: [], config: { ...DEFAULT_COMPACTION, contextWindow: 1000 } },
+      { force: true, retainTokens: 0 },
+    );
+    expect(result.changed).toBe(true);
+    const surface = projectSurface(log.readAll());
+    // 末条 tool_result 必须与其 assistant(tool_call) 一同保留（无孤儿 tool_result）
+    expect(surface.map((i) => i.message.role)).toEqual(["user", "assistant", "tool_result"]);
+    expect(surface[1]!.message.content[0]!.type).toBe("tool_call");
   });
 
   it("代数闸门：压缩失败（摘要请求失败）→ 放行原始错误，Turn 以 error 收尾", async () => {

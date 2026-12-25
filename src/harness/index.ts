@@ -27,6 +27,7 @@ export {
   DEFAULT_PRUNE,
   PRUNE_PLACEHOLDER,
   type PruneConfig,
+  type ProjectSurfaceOptions,
   type SurfaceItem,
 } from "./session/project";
 export { countTurns, currentGeneration, retryBudgetUsed, lastRequestHeader } from "./session/queries";
@@ -54,12 +55,14 @@ export {
   heuristicTextTokens,
   heuristicMessageTokens,
   heuristicRequestTokens,
+  calibratedRequestTokens,
   codePointLength,
   IMAGE_HEURISTIC_TOKENS,
 } from "./context/meter";
 export {
   compactConversation,
   selectShadowInterval,
+  effectiveCompactionThreshold,
   DEFAULT_COMPACTION,
   type CompactionConfig,
   type CompactDeps,

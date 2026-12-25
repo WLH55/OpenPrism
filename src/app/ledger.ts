@@ -43,6 +43,8 @@ export interface PlanRecord extends LedgerEventBase {
   /** 执行内容（2026-10-17 计划执行内容存储与AI读取）：自由文本（组数×次数/步骤/要点，≤8000 字）。
    * 修订=追加新版本行，details 随快照走；AI 经 query_ledger what=plan 单查全文，列表只带 hasDetails 标记 */
   details?: string;
+  /** 仅在这些星期执行（1=周一 … 7=周日；2026-12-25 Phase 2）：缺省 = 不限星期 */
+  weekdays?: number[];
 }
 
 /** 打卡：认证"计划做了没"（引用 planId，不与流水混同） */
@@ -114,7 +116,7 @@ export function insertLedgerRecord(db: DatabaseSync, uid: string, record: Ledger
       break;
     case "plan":
       db.prepare(
-        "INSERT INTO ledger_entries (uid, seq, kind, ts, source, actor_conv, actor_agent, plan_id, title, scope, due, ndays, times_per_period, plan_goal_id, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO ledger_entries (uid, seq, kind, ts, source, actor_conv, actor_agent, plan_id, title, scope, due, ndays, times_per_period, plan_goal_id, details, weekdays_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       ).run(
         uid,
         record.seq,
@@ -131,6 +133,7 @@ export function insertLedgerRecord(db: DatabaseSync, uid: string, record: Ledger
         record.timesPerPeriod ?? null,
         record.goalId ?? null,
         record.details ?? null,
+        record.weekdays && record.weekdays.length > 0 ? JSON.stringify(record.weekdays) : null,
       );
       break;
     case "checkin":
@@ -200,6 +203,7 @@ type LedgerRow = {
   ndays: number | null;
   times_per_period: number | null;
   details: string | null;
+  weekdays_json: string | null;
   checkin_plan_id: string | null;
   at: number | null;
   done: number | null;
@@ -255,6 +259,7 @@ function rowToRecord(row: LedgerRow): LedgerRecord | null {
         ...(row.times_per_period !== null ? { timesPerPeriod: row.times_per_period } : {}),
         ...(row.plan_goal_id !== null ? { goalId: row.plan_goal_id } : {}),
         ...(row.details !== null ? { details: row.details } : {}),
+        ...(row.weekdays_json !== null ? { weekdays: JSON.parse(row.weekdays_json) as number[] } : {}),
       };
     case "goal":
       return {
@@ -322,6 +327,33 @@ export class Ledger {
       return full;
     };
     const appended = this.queue.then(run, run); // 前序失败也继续（队列不因单条失败卡死）
+    this.queue = appended.catch(() => undefined);
+    return appended;
+  }
+
+  /** 原子多条追加（如 update_plan 新版本 + void 旧版本）：单事务提交，失败回滚库与内存序号 */
+  appendBatch(records: LedgerAppend[], ts: number = Date.now()): Promise<LedgerRecord[]> {
+    const run = async (): Promise<LedgerRecord[]> => {
+      if (records.length === 0) return [];
+      const prevNextSeq = this.nextSeq;
+      const fulls = records.map((record) => ({ ...record, seq: this.nextSeq++, ts }) as LedgerRecord);
+      this.db.exec("BEGIN");
+      try {
+        for (const full of fulls) insertLedgerRecord(this.db, this.uid, full);
+        this.db.exec("COMMIT");
+      } catch (error) {
+        try {
+          this.db.exec("ROLLBACK");
+        } catch {
+          // 保留原错
+        }
+        this.nextSeq = prevNextSeq;
+        throw error;
+      }
+      this.records.push(...fulls);
+      return fulls;
+    };
+    const appended = this.queue.then(run, run);
     this.queue = appended.catch(() => undefined);
     return appended;
   }

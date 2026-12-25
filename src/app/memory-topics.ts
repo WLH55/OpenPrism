@@ -315,8 +315,11 @@ export interface ObserveTopicsResult {
   promotedItems: MemoryItem[];
 }
 
+/** 瞬态健康/一次性提醒词过滤（2026-12-25 Phase 2）：避免「感冒恢复」「记得喝水」晋升为永久 interest */
+const TRANSIENT_TOPIC_RE = /(?:感冒|发烧|咳嗽|嗓子疼|喉咙痛|腹泻|拉肚子|头痛|头疼|牙疼|失眠|扭伤|生病|看病|吃药|打针|康复|痊愈|体检|闹钟|提醒|打卡|待办)/;
+
 /**
- * 计数与晋升（WeKnora observeTopics）：净化 → 三级归一 → 逐个 bump（遗忘主题跳过）→
+ * 计数与晋升（WeKnora observeTopics）：净化 → 过滤瞬态词 → 三级归一 → 逐个 bump（遗忘主题跳过）→
  * 别名增长时作废对应 interest 的向量（回填按新说法重建）→ 达阈值且未晋升 → 写 interest 条目 → 标 promoted。
  * 晋升写入被拒（墓碑/重复）也照样标 promoted——被遗忘过一次的主题不该每轮重新自荐。
  */
@@ -329,7 +332,7 @@ export async function observeTopics(deps: {
   threshold?: number;
   adjudicate?: TopicAdjudicator;
 }): Promise<ObserveTopicsResult> {
-  const surfaces = deps.topics.map(sanitizeTopicLabel).filter((t) => t !== "");
+  const surfaces = deps.topics.map(sanitizeTopicLabel).filter((t) => t !== "" && !TRANSIENT_TOPIC_RE.test(t));
   if (surfaces.length === 0) return { counted: 0, promoted: [], promotedItems: [] };
   const resolutions = await resolveTopics({ db: deps.db, uid: deps.uid, surfaces, ...(deps.adjudicate ? { adjudicate: deps.adjudicate } : {}) });
   const threshold = deps.threshold ?? 3;

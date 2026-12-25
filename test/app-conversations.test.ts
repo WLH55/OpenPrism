@@ -219,7 +219,7 @@ describe("ConversationStore（批次2：伙伴与装配）", () => {
     expect(mock.requests[0]!.system).toContain("OpenPrism");
     expect(mock.requests[0]!.system).not.toContain("save_preference"); // 守则零工具名（2026-11-18）
     expect(mock.requests[0]!.tools?.map((t) => t.name).sort()).toEqual([
-      "cancel_plan", "checkin_plan", "compact", "create_plan", "create_task", "delete_task", "query_ledger", "query_tasks", "read_shadow", "record_flow", "save_preference", "search_memory", "set_conversation_scene", "update_plan", "update_task", "void_flow",
+      "cancel_plan", "checkin_plan", "compact", "create_plan", "create_task", "delete_task", "manage_memory", "query_ledger", "query_tasks", "read_shadow", "record_flow", "save_preference", "search_memory", "set_conversation_scene", "update_plan", "update_task", "void_flow",
     ]);
   });
 
@@ -236,7 +236,7 @@ describe("ConversationStore（批次2：伙伴与装配）", () => {
     await store.send(UID, entry.id, "把这个会话归到装修场景");
     await (await store.agent(UID, entry.id)).whenIdle();
     expect((mock.requests[0]!.tools ?? []).map((t) => t.name).sort()).toEqual([
-      "cancel_plan", "checkin_plan", "compact", "create_plan", "create_task", "create_widget", "delete_task", "delete_widget", "list_widgets", "query_ledger", "query_tasks", "read_shadow", "record_flow", "save_preference", "search_memory", "set_conversation_scene", "update_plan", "update_task", "update_widget", "void_flow",
+      "cancel_plan", "checkin_plan", "compact", "create_plan", "create_task", "create_widget", "delete_task", "delete_widget", "list_widgets", "manage_memory", "query_ledger", "query_tasks", "read_shadow", "record_flow", "save_preference", "search_memory", "set_conversation_scene", "update_plan", "update_task", "update_widget", "void_flow",
     ]);
     // 工具作用于当前会话：落库 + 回执入会话日志（model-visible means logged）
     expect((await store.list(UID)).find((c) => c.id === entry.id)?.scene).toBe("装修");
@@ -306,7 +306,7 @@ describe("ConversationStore（批次2：伙伴与装配）", () => {
     await store.send(UID, entry.id, "帮我看看");
     await (await store.agent(UID, entry.id)).whenIdle();
     const names = mock.requests[0]!.tools!.map((t) => t.name).sort();
-    expect(names).toEqual(["compact", "create_task", "delete_task", "load_skill", "query_ledger", "query_tasks", "read_shadow", "read_skill_file", "save_preference", "search_memory", "update_task"]);
+    expect(names).toEqual(["compact", "create_task", "delete_task", "load_skill", "manage_memory", "query_ledger", "query_tasks", "read_shadow", "read_skill_file", "save_preference", "search_memory", "update_task"]);
     const userWire = mock.requests[0]!.messages.find((m) => m.role === "user")!;
     const wireText = JSON.stringify(userWire.content);
     expect(wireText).toContain("已安装技能"); // 目录在回合上下文注入块（2026-11-18 出 system）
@@ -769,8 +769,8 @@ describe("档案时区装配（2026-09-29 SDD 用户档案时区）", () => {
     expect(mock.requests[1]!.system).toBe(mock.requests[0]!.system);
     const secondWire = mock.requests[1]!.messages.filter((m) => m.role === "user").at(-1)!;
     expect(JSON.stringify(secondWire)).toContain(`今天是 ${expectDate} ${shiftedDay}`); // 新回合注入仍在（NOW 固定同分钟）
-    // AC3：wire 中至多一个注入块——第二回合请求里第一回合的注入已剥离
-    expect(JSON.stringify(mock.requests[1]!.messages).match(/〔系统上下文〕/g)).toHaveLength(1);
+    // 2026-12-25 Phase 3：停止剥离历史轻量 context，保护 Turn N-1 前缀 KV Cache 命中
+    expect(JSON.stringify(mock.requests[1]!.messages).match(/〔系统上下文〕/g)).toHaveLength(2);
   });
 });
 
@@ -820,12 +820,12 @@ describe("回合上下文注入（2026-10-14 前缀缓存稳定化）", () => {
     const wire1 = JSON.stringify(mock.requests[0]!.messages.find((m) => m.role === "user"));
     expect(wire1).toContain("备战十一月的城市马拉松"); // 本回合话题命中 → 随注入进 wire
 
-    await store.send(UID, entry.id, "今晚吃火锅");
+    await store.send(UID, entry.id, "今晚和朋友去吃重庆火锅");
     await (await store.agent(UID, entry.id)).whenIdle();
     const opener2 = mock.requests[1]!.messages.filter((m) => m.role === "user").at(-1)!;
     const injected = opener2.content[0];
     expect(injected.type === "text" && injected.text.startsWith("〔系统上下文〕")).toBe(true);
-    expect(injected.type === "text" && injected.text.includes("备战十一月的城市马拉松")).toBe(false); // 词法不命中 → 无该情境段
+    expect(injected.type === "text" && injected.text.includes("备战十一月的城市马拉松")).toBe(false); // 实质新话题不命中 → 无该情境段
   });
 });
 
@@ -938,10 +938,9 @@ describe("模型身份注入（2026-10-19 模型身份可见性）", () => {
 
 describe("手动压缩入口（2026-10-19）", () => {
   const step = () => ({ message: { role: "assistant" as const, content: [{ type: "text" as const, text: "ok" }] } });
-  // 窗口 8000：阈值 6400 大于装配开销（system 383 + 工具表 ~1670 + 消息）→ 回合内自动压缩不触发；
-  // 保留量 0.16×8000 = 1280 token → 三回合（每回合一条长消息，约 760 token）让保留区停在最后一段、区间非空
-  // （轮边界语义：从最后一段整轮累加、装不下即停——两回合即有可压区间，三回合区间更充裕）
-  const LONG = "长".repeat(3000);
+  // 窗口 16000：阈值 12800 大于装配开销（system + 工具表含 wire 包装 + 消息）→ 回合内自动压缩不触发；
+  // 保留量 0.16×16000 = 2560 token → 三回合（每回合一条 1500 字中文消息，CJK 1.0 tok/字）保留最后一段，遮蔽前两段
+  const LONG = "长".repeat(1500);
 
   it("compactNow：三回合历史后手动压缩成功，compaction/summary 落日志", async () => {
     const db = testDb();
@@ -951,7 +950,7 @@ describe("手动压缩入口（2026-10-19）", () => {
       { kind: "fn", fn: async () => step() },
       { kind: "text", text: "# 摘要" },
     ]);
-    const deps = makeDeps(db, mock.adapter as LlmAdapter, { ...MODEL, contextWindow: 8000 });
+    const deps = makeDeps(db, mock.adapter as LlmAdapter, { ...MODEL, contextWindow: 16_000 });
     const store = deps.makeStore();
     const entry = await store.create(UID);
     await store.send(UID, entry.id, `第一回合 ${LONG}`);
@@ -993,7 +992,7 @@ describe("手动压缩入口（2026-10-19）", () => {
 
   it("AI 调 compact 工具：设置标志 → 本回合结束后间隙执行压缩（app 装配延迟引用真实链路）", async () => {
     const db = testDb();
-    const long = "长".repeat(6000); // 单条约 1500 token：两条长消息后遮蔽首条，尾部保留量（1280）在边界内
+    const long = "长".repeat(2800); // 单条约 2800 token（CJK 1.0 tok/字）：两条长消息后遮蔽前两段，尾部保留量（2560）只保末回合
     const mock = createMockLlmAdapter([
       { kind: "text", text: "第一回合的普通回复" },
       { kind: "text", text: "第二回合的普通回复" },
@@ -1001,7 +1000,7 @@ describe("手动压缩入口（2026-10-19）", () => {
       { kind: "text", text: "好的，马上压缩" },
       { kind: "text", text: "# 摘要" },
     ]);
-    const deps = makeDeps(db, mock.adapter as LlmAdapter, { ...MODEL, contextWindow: 8000 });
+    const deps = makeDeps(db, mock.adapter as LlmAdapter, { ...MODEL, contextWindow: 16_000 });
     const store = deps.makeStore();
     const entry = await store.create(UID);
     await store.send(UID, entry.id, `先聊一段长的 ${long}`);

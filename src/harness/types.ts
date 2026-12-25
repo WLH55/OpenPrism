@@ -11,6 +11,9 @@ export interface ToolCallBlock {
   id: string;
   name: string;
   arguments: unknown;
+  /** 可选：流式/非流式参数 JSON 解析失败元信息（不混入 arguments，供管线返回 TOOL_ARGS_PARSE_ERROR 并原样回传） */
+  parseError?: string;
+  rawArguments?: string;
 }
 
 /** 图片（多模态输入）：data 为 base64 裸数据（不含 data: 前缀），adapter 拼成自家协议的图片部件。
@@ -53,7 +56,7 @@ export interface UserMessage {
 export interface AssistantMessage {
   role: "assistant";
   content: ContentBlock[];
-  /** 思维链（reasoning 模型输出）：只展示不回传——wire 映射剔除、压力计量不计 */
+  /** 思维链（reasoning 模型输出）：默认只展示；同 Turn 工具循环按厂商协议回传 */
   reasoning?: string;
   /** 流被中止时已收到的部分内容（设计 §3 abort 保留部分输出） */
   interrupted?: boolean;

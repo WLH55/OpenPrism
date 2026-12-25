@@ -93,7 +93,8 @@ describe("widget 工具契约", () => {
     const value = await tool.execute({ kind: "progress", title: "《三体》阅读", payload: { value: 120, target: 300, unit: "页" } }, ctx);
     expect(value).toMatchObject({ kind: "progress", title: "《三体》阅读" });
     expect(store.list("u1")).toHaveLength(1);
-    expect(tool.output.render({}, value)[0]).toMatchObject({ type: "text", text: "已在「今天」页创建进度卡「《三体》阅读」" });
+    expect(tool.output.render({}, value)[0]).toMatchObject({ type: "text", text: expect.stringContaining("已在「今天」页创建进度卡「《三体》阅读」(") });
+    expect(tool.output.renderForUi?.({}, value)).toBe("已在「今天」页创建进度卡「《三体》阅读」");
   });
 
   it("update_widget：推进度回执带当前值；id 必填中文报错", async () => {
@@ -101,7 +102,8 @@ describe("widget 工具契约", () => {
     const card = store.create("u1", { kind: "progress", title: "读书", payload: { value: 120, target: 300, unit: "页" } });
     const value = await by("update_widget").execute({ id: card.id, payload: { value: 150 } }, ctx);
     expect((value as { payload: ProgressPayload }).payload.value).toBe(150);
-    expect(by("update_widget").output.render({}, value)[0]).toMatchObject({ type: "text", text: "已更新卡片「读书」（当前 150页/300）" });
+    expect(by("update_widget").output.render({}, value)[0]).toMatchObject({ type: "text", text: `已更新卡片「读书」(${card.id})（当前 150页/300）` });
+    expect(by("update_widget").output.renderForUi?.({}, value)).toBe("已更新卡片「读书」（当前 150页/300）");
     await expect(by("update_widget").execute({}, ctx)).rejects.toThrow("id 必填");
   });
 
@@ -109,7 +111,8 @@ describe("widget 工具契约", () => {
     const { by, store } = fresh();
     const card = store.create("u1", { kind: "note", title: "聚焦", payload: { text: "发票" } });
     const empty = await by("list_widgets").execute({}, ctx);
-    expect(by("list_widgets").output.render({}, empty)[0]).toMatchObject({ type: "text", text: "现有 1 张卡片：「聚焦」(note)" });
+    expect(by("list_widgets").output.render({}, empty)[0]).toMatchObject({ type: "text", text: `现有 1 张卡片：\n- ${card.id}｜聚焦(note)：发票` });
+    expect(by("list_widgets").output.renderForUi?.({}, empty)).toBe("现有 1 张卡片：「聚焦」(note)");
     await by("delete_widget").execute({ id: card.id }, ctx);
     const after = await by("list_widgets").execute({}, ctx);
     expect(by("list_widgets").output.render({}, after)[0]).toMatchObject({ type: "text", text: "「今天」页还没有自定义卡片" });

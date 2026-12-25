@@ -25,7 +25,7 @@ import { MemoryExtractor, migrateLegacyMemory, nightlyDue } from "./memory-extra
 import { createMemoryVector } from "./memory-vector";
 import { Scheduler, TaskStore, taskTriggerMessage, type TaskDef, type TaskRunTrigger } from "./tasks";
 import { NotificationStore } from "./notify";
-import { WechatBridge, withContextNudge } from "./wechat-bridge";
+import { WecomBridge } from "./wecom";
 import { WidgetStore } from "./widgets";
 import { createAppServer } from "./server";
 import { createOpenAICompatAdapter, type LlmAdapter } from "../harness/index";
@@ -178,26 +178,23 @@ async function main(): Promise<void> {
       memoryVector,
       tasks,
       widgets,
-      // 微信绑定真相（A4 2026-10-06）：create_task/update_task 设 wechat 渠道时结果回报；桥在下方构建，回调惰性求值无 TDZ 问题
-      wechatStatus: (uid: string): { bound: boolean; state: "active" | "expired"; lastMsgTs?: number } => wechat.status(uid),
+      // 微信绑定真相（A4 2026-10-06；2026-12-25 切企业微信插件）：create_task/update_task 设 wechat 渠道时结果回报
+      wechatStatus: (uid: string): { bound: boolean; state: "active" | "disabled" } => {
+        const st = wecom.status(uid);
+        return { bound: st.bound, state: st.state };
+      },
       onTurnDone: (uidTurn) => memoryExtractor.notify(uidTurn),
       turnDeadlineMs: () => turnDeadlineMs,
     },
     db,
   );
 
-  // 微信桥（2026-09-27）：iLink 长轮询 + 任务通知推送；先于 taskRunner 装配（通知加推用），
-  // 启动即恢复已绑定用户的轮询（expired 绑定不启，等重新扫码）
-  const wechat = new WechatBridge({ env: nodeEnv, db, masterKey, conversations, notifications });
-  wechat.startAll();
+  // 企业微信自建应用（微信插件）唯一微信双向通道（2026-12-25 Phase 1 替换 iLink）
+  const wecom = new WecomBridge({ env: nodeEnv, db, masterKey, conversations });
 
   // 任务执行体（调度/手动共用）：跑进该伙伴的固定提醒会话（不存在即创建、置顶显示），
   // 助手回复直接落在会话里；同时落一条站内通知兜底（提醒页徽标）。
-  // 投给模型的是触发上下文（自动触发说明 + 任务内容 + 重复规则 + 计划/触发时刻），不是光秃秃一句指令——
-  // 否则模型把到点指令当成用户刚说的话，回头反问"每天还是今天一次、几点提醒"。
-  // 任务级通知渠道（2026-09-27）：选微信机器人 = 站内记录之上加推；未绑定静默退站内，任务不失败。
-  // 失败可见化（2026-10-06）：绑定过但推送失败 → 12h 去重的站内提醒（进程内 Map，重启丢一次可接受），
-  // 文案按原因给可操作指引；推送文本自身在上下文临近过期（≥11h 无用户消息）时内嵌一句回复引导。
+  // 任务级通知渠道：选微信机器人 = 站内记录之上经企业微信插件直推个人微信（无 12h 断联限制）；未配置静默退站内，任务不失败。
   const wechatPushWarnedAt = new Map<string, number>();
   const taskRunner = async (uidRun: string, task: TaskDef, run: TaskRunTrigger): Promise<void> => {
     const feed = await conversations.ensureTaskFeed(uidRun, task.agentId);
@@ -214,21 +211,18 @@ async function main(): Promise<void> {
         : "（任务已执行，无文本输出）";
     await notifications.push(uidRun, { kind: "task_message", taskId: task.id, text }); // 站内存全文（2026-11-04 截断修复，原裁 500）
     if (task.notifyChannel === "wechat") {
-      const bind = wechat.status(uidRun);
-      // 完整「标题+正文」交给桥分段发送（2026-11-04 截断修复，原裁 480——每日简报断半句的根因）
-      const outcome = await wechat.pushToWechat(uidRun, withContextNudge(`【${task.title}】${text}`, bind.lastMsgTs, Date.now()));
-      if (!outcome.delivered && outcome.reason !== "unbound") {
+      const outcome = await wecom.pushToWechat(uidRun, `【${task.title}】${text}`);
+      if (!outcome.delivered && outcome.reason !== "unbound" && outcome.reason !== "disabled") {
         const now = Date.now();
-        if (now - (wechatPushWarnedAt.get(uidRun) ?? 0) >= 12 * 3600_000) {
+        const dedupKey = `${uidRun}:${outcome.reason}`;
+        if (now - (wechatPushWarnedAt.get(dedupKey) ?? 0) >= 12 * 3600_000) {
           const hint =
-            outcome.reason === "stale-context"
-              ? `⚠️ 微信推送失败（对话窗口过期）：「${task.title}」只落了站内。在微信里给机器人随便回一句话，之后的推送就会恢复。`
-              : outcome.reason === "rebind"
-                ? "⚠️ 微信推送失败：微信绑定已过期——到「IM 通道」页重新扫码即可恢复。"
-                : `⚠️ 微信推送失败（${outcome.message ?? "未知原因"}）——这条提醒已落站内。`;
+            outcome.reason === "auth"
+              ? `⚠️ 微信推送失败（凭据或可信 IP 校验未通过）：「${task.title}」只落了站内。请到「IM 通道」页检查企业微信配置。`
+              : `⚠️ 微信推送失败（${outcome.message ?? "未知原因"}）——这条提醒已落站内。`;
           try {
             await notifications.push(uidRun, { kind: "wechat_push_failed", text: hint });
-            wechatPushWarnedAt.set(uidRun, now); // 发送成功才占用 12h 去重名额——失败不禁声下一次
+            wechatPushWarnedAt.set(dedupKey, now); // 发送成功才占用 12h 去重名额
           } catch {
             // 站内提醒尽力而为
           }
@@ -316,7 +310,7 @@ async function main(): Promise<void> {
     notifications,
     taskRunner,
     widgets,
-    wechat, // 微信桥（2026-09-27）：IM 绑定路由
+    wecom, // 企业微信自建应用（微信插件）唯一微信双向通道（2026-12-25）
     skillInstaller,
     skillFiles,
     skillUninstall: { docker, filesRoot: skillsRoot },
@@ -325,6 +319,7 @@ async function main(): Promise<void> {
 
   const scheduler = new Scheduler({
     uids: () => [...users.values()].map((u) => u.uid),
+    canRunUid: async (uidCheck) => (await modelConfigFor(uidCheck)) !== null,
     tasks,
     runTask: taskRunner,
     now: () => Date.now(),
@@ -371,13 +366,29 @@ async function main(): Promise<void> {
   const nightlyTimer = setInterval(() => {
     void runConsolidateForAll("nightly");
   }, NIGHTLY_CHECK_MS);
-  process.on("SIGINT", () => {
+  // 记忆使用计数异步批量 flush（2026-12-25 Phase 1）：替代热路径逐条同步 fsync
+  const memoryFlushTimer = setInterval(() => {
+    try {
+      memory.flushTouchBuffer();
+    } catch (error) {
+      process.stdout.write(`[openprism] memory touch flush failed: ${String((error as Error).message)}\n`);
+    }
+  }, 60 * 1000);
+  const shutdown = () => {
     scheduler.stop();
     clearInterval(extractTimer);
     clearInterval(nightlyTimer);
     clearInterval(turnWatchTimer);
+    clearInterval(memoryFlushTimer);
+    try {
+      memory.flushTouchBuffer();
+    } catch {
+      // 关停尽力落盘
+    }
     server.close(() => process.exit(0));
-  });
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
 
   await new Promise<void>((resolveListen) => server.listen(port, "0.0.0.0", resolveListen));
   process.stdout.write(`[openprism] listening on http://127.0.0.1:${port} (data: ${dataRoot}${existsSync(staticDir) ? ", static: web/dist" : ""})\n`);

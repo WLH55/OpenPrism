@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api2, type MemoryItemLoose, type MemoryOverviewLoose, type MemoryTopicLoose } from "../api";
 
-const KIND_LABEL: Record<string, string> = { profile: "画像", preference: "偏好", fact: "事实", task: "任务", interest: "兴趣" };
+const KIND_LABEL: Record<string, string> = { profile: "画像", preference: "偏好", fact: "事实", task: "任务", interest: "兴趣", state: "状态" };
 const ORIGIN_LABEL: Record<string, string> = { explicit: "显式", extracted: "后台", manual: "手动" };
 const STATUS_TABS: { key: string; label: string; icon: string }[] = [
   { key: "active", label: "生效中", icon: "✅" },
@@ -16,6 +16,7 @@ const KIND_TABS: { key: string; label: string }[] = [
   { key: "fact", label: "事实" },
   { key: "task", label: "任务" },
   { key: "interest", label: "兴趣" },
+  { key: "state", label: "状态" },
 ];
 
 function fmtTime(ts: number): string {
@@ -336,6 +337,11 @@ export function Memory() {
                   <div className="text-[15px] leading-relaxed text-ink">{item.content}</div>
                   <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink3">
                     <span className="rounded-full border border-line px-1.5 py-0.5">{KIND_LABEL[item.kind] ?? item.kind}</span>
+                    {item.kind === "state" && item.stateStatus && (
+                      <span className={`rounded-full px-1.5 py-0.5 ${item.stateStatus === "ongoing" ? "bg-accent3 text-accent" : "border border-line text-ink3"}`}>
+                        {item.stateStatus === "ongoing" ? "进行中" : "已结束"}
+                      </span>
+                    )}
                     {item.topic !== "" && <span className="rounded-full bg-accent3 px-1.5 py-0.5 text-accent">{item.topic}</span>}
                     <span>{"●".repeat(item.importance)}{"○".repeat(5 - item.importance)}</span>
                     <span>{ORIGIN_LABEL[item.origin] ?? item.origin}</span>

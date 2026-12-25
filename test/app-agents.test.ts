@@ -33,9 +33,10 @@ describe("composeAssistantPrompt", () => {
 
   it("记忆段守则进 system（显式偏好才记；零工具名——用法归工具 description）", () => {
     const prompt = composeAssistantPrompt({});
-    expect(prompt).toContain("记进长期记忆");
+    expect(prompt).toContain("记入长期记忆");
     expect(prompt).toContain("不要猜");
     expect(prompt).not.toContain("save_preference");
+    expect(prompt).not.toContain("manage_memory");
   });
 
   it("提醒会话：taskFeed 时附加自动触发规则，普通会话不带", () => {

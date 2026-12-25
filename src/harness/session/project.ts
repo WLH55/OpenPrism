@@ -79,10 +79,11 @@ function codePointLength(text: string): number {
   return [...text].length;
 }
 
-function pruneToolResult(message: ToolResultMessage, cfg: PruneConfig): ToolResultMessage {
+export function pruneToolResult(message: ToolResultMessage, cfg: PruneConfig): ToolResultMessage {
   let changed = false;
   const content = message.content.map((block) => {
     if (block.type !== "text") return block;
+    if (block.text.length <= cfg.thresholdChars) return block; // 短文本快路径：免 [...text] 全量拆数组
     const cps = [...block.text];
     if (cps.length <= cfg.thresholdChars) return block;
     changed = true;
@@ -107,30 +108,63 @@ export function summaryCheckpointMessage(summary: string, range?: readonly [numb
   return { role: "user", content: [{ type: "text", text: `${summary}${note}` }] };
 }
 
-/** 从日志投影模型可见历史：跳过遮蔽区间、应用裁剪规则；传了 dateAnchorTz 再给每条用户消息注入日期锚 */
-export function projectSurface(events: SessionEvent[], prune: PruneConfig = DEFAULT_PRUNE, dateAnchorTz?: number): SurfaceItem[] {
+export interface ProjectSurfaceOptions {
+  /** 仅投影最近 N 个回合（turn/start 边界；用于定时任务等轻量工作面，日志原文永不删除，铁律 2） */
+  maxRecentTurns?: number;
+}
+
+/** 从日志投影模型可见历史：
+ * - 增量跳过已被 compaction/summary 遮蔽的区间（仅在 start 处插入 checkpoint）
+ * - 每条 user/message 的 event.context 原地不可变并入（不再剥离 Turn N-1 context，保护前缀 KV Cache！）
+ * - 历史超大 file 文本块（早于最后回合）按阈值头尾裁剪 */
+export function projectSurface(
+  events: SessionEvent[],
+  prune: PruneConfig = DEFAULT_PRUNE,
+  dateAnchorTz?: number,
+  opts?: ProjectSurfaceOptions,
+): SurfaceItem[] {
   let items: SurfaceItem[] = [];
-  // 回合上下文注入（2026-10-14 前缀缓存稳定化）：只并入最后一条带 context 的用户消息——
-  // 历史注入剥离使 wire 至多一个注入块（历史不膨胀），缓存失配点被压在历史尾部（system 与深历史持续命中）。
-  // 按 seq 记位（压缩会重建 items，下标不稳）；该消息若被压缩区间吞掉则自然放弃注入。
-  let lastContext: { seq: number; text: string } | undefined;
   const turnStartSeqs: number[] = [];
-  // 悬空 tool_call 补全预扫描：结果 id 全集（含遮蔽区间内——压缩遮蔽不切开 call/result 配对，
-  // 遮蔽内的结果只会对应遮蔽内的调用，不影响可见面的配对判定）
   const answeredCalls = new Set<string>();
+  // 预计算最终生效的遮蔽区间（按 seq 跳过中间被遮蔽事件的投影/裁剪开销）
+  const activeCompactions: Array<{ start: number; end: number; summary: string }> = [];
   for (const event of events) {
-    if (event.type === "tool/result") answeredCalls.add(event.id);
+    if (event.type === "compaction/summary") {
+      const [start, end] = event.shadowed;
+      for (let i = activeCompactions.length - 1; i >= 0; i--) {
+        const prev = activeCompactions[i]!;
+        if (prev.start >= start && prev.end <= end) activeCompactions.splice(i, 1);
+      }
+      activeCompactions.push({ start, end, summary: event.summary });
+    }
   }
+  const compactionByStart = new Map(activeCompactions.map((c) => [c.start, c]));
+  const isShadowed = (seq: number): boolean => activeCompactions.some((c) => seq >= c.start && seq <= c.end);
+  for (const event of events) {
+    if (event.type === "tool/result" && !isShadowed(event.seq)) answeredCalls.add(event.id);
+  }
+  const insertedCheckpoints = new Set<number>();
+
   for (const event of events) {
     if (event.type === "turn/start") turnStartSeqs.push(event.seq);
+    const maybeComp = compactionByStart.get(event.seq);
+    if (maybeComp && !insertedCheckpoints.has(maybeComp.start)) {
+      insertedCheckpoints.add(maybeComp.start);
+      items.push({ seq: maybeComp.start, message: summaryCheckpointMessage(maybeComp.summary, [maybeComp.start, maybeComp.end]) });
+    }
+    if (event.type !== "compaction/summary" && isShadowed(event.seq)) continue;
     switch (event.type) {
-      case "user/message":
-        items.push({
-          seq: event.seq,
-          message: dateAnchorTz === undefined ? event.message : anchorUserMessageDate(event, dateAnchorTz),
-        });
-        if (event.context !== undefined && event.context !== "") lastContext = { seq: event.seq, text: event.context };
+      case "user/message": {
+        let message: UserMessage = dateAnchorTz === undefined ? event.message : anchorUserMessageDate(event, dateAnchorTz);
+        if (event.context !== undefined && event.context !== "") {
+          message = {
+            ...message,
+            content: [{ type: "text", text: `${TURN_CONTEXT_LABEL}\n${event.context}` }, ...message.content],
+          };
+        }
+        items.push({ seq: event.seq, message });
         break;
+      }
       case "assistant/message":
         items.push({ seq: event.seq, message: event.message });
         // 悬空补全：硬崩溃留在日志里的无结果调用，紧随其后插合成 isError 结果，保 wire 协议合法
@@ -164,18 +198,20 @@ export function projectSurface(events: SessionEvent[], prune: PruneConfig = DEFA
         });
         break;
       case "compaction/summary": {
-        // 遮蔽区间内条目整体丢弃，checkpoint 摘要消息落在区间起点位置
         const [start, end] = event.shadowed;
-        const kept = items.filter((it) => it.seq < start || it.seq > end);
-        let insertAt = kept.length;
-        for (let i = 0; i < kept.length; i++) {
-          if (kept[i]!.seq > start) {
-            insertAt = i;
-            break;
+        if (!insertedCheckpoints.has(start) && activeCompactions.some((c) => c.start === start && c.end === end)) {
+          insertedCheckpoints.add(start);
+          const kept = items.filter((it) => it.seq < start || it.seq > end);
+          let insertAt = kept.length;
+          for (let i = 0; i < kept.length; i++) {
+            if (kept[i]!.seq > start) {
+              insertAt = i;
+              break;
+            }
           }
+          kept.splice(insertAt, 0, { seq: start, message: summaryCheckpointMessage(event.summary, event.shadowed) });
+          items = kept;
         }
-        kept.splice(insertAt, 0, { seq: start, message: summaryCheckpointMessage(event.summary, event.shadowed) });
-        items = kept;
         break;
       }
       default:
@@ -183,23 +219,43 @@ export function projectSurface(events: SessionEvent[], prune: PruneConfig = DEFA
         break;
     }
   }
-  // 图片回合窗口（2026-10-17 媒体膨胀治理）：cutoff = 倒数第 imageTurnWindow 个回合边界（turn/start 的 seq），
-  // 更早回合的图片换占位——模型回答过老图后不再携带像素，请求体不随历史图片数线性膨胀。
-  // 回合数不足窗口 = 全保留（现行为）；窗口 ≤ 0 = 全占位（显式关图片）。
+  // 图片回合窗口（2026-10-17 媒体膨胀治理）
   if (prune.imageTurnWindow <= 0) {
     elideImagesOlderThan(items, Infinity);
   } else if (turnStartSeqs.length > prune.imageTurnWindow) {
     const cutoff = turnStartSeqs[turnStartSeqs.length - prune.imageTurnWindow]!;
     elideImagesOlderThan(items, cutoff);
   }
-  if (lastContext !== undefined) {
-    const target = items.find((it) => it.seq === lastContext!.seq);
-    if (target && target.message.role === "user") {
-      target.message = {
-        ...target.message,
-        content: [{ type: "text", text: `${TURN_CONTEXT_LABEL}\n${lastContext.text}` }, ...target.message.content],
-      };
+  // 历史超大文本附件裁剪（2026-12-25 Phase 3）：早于最新回合的 file 块按阈值头尾裁剪，防长附件永久膨胀
+  if (turnStartSeqs.length > 1) {
+    const lastTurnStart = turnStartSeqs[turnStartSeqs.length - 1]!;
+    for (const item of items) {
+      if (item.seq >= lastTurnStart || item.message.role !== "user") continue;
+      let changed = false;
+      const content = item.message.content.map((block) => {
+        if (block.type !== "file" || block.text.length <= prune.thresholdChars) return block;
+        let headEnd = Math.min(block.text.length, prune.headChars);
+        if (headEnd > 0 && headEnd < block.text.length) {
+          const code = block.text.charCodeAt(headEnd - 1);
+          if (code >= 0xd800 && code <= 0xdbff) headEnd -= 1;
+        }
+        let tailStart = Math.max(headEnd, block.text.length - prune.tailChars);
+        if (tailStart > headEnd && tailStart < block.text.length) {
+          const code = block.text.charCodeAt(tailStart);
+          if (code >= 0xdc00 && code <= 0xdfff) tailStart += 1;
+        }
+        changed = true;
+        return {
+          ...block,
+          text: `${block.text.slice(0, headEnd)}\n${PRUNE_PLACEHOLDER}\n${block.text.slice(tailStart)}`,
+        };
+      });
+      if (changed) item.message = { ...item.message, content };
     }
+  }
+  if (opts?.maxRecentTurns !== undefined && opts.maxRecentTurns > 0 && turnStartSeqs.length > opts.maxRecentTurns) {
+    const cutoffSeq = turnStartSeqs[turnStartSeqs.length - opts.maxRecentTurns]!;
+    items = items.filter((it) => it.seq >= cutoffSeq);
   }
   return items;
 }
@@ -207,6 +263,11 @@ export function projectSurface(events: SessionEvent[], prune: PruneConfig = DEFA
 /** 注入块的固定前缀标签：与用户消息正文区分（正文内出现同串也无妨——按 content 首块结构并入，不依赖标签做解析） */
 export const TURN_CONTEXT_LABEL = "〔系统上下文〕";
 
-export function deriveMessages(events: SessionEvent[], prune: PruneConfig = DEFAULT_PRUNE, dateAnchorTz?: number): Message[] {
-  return projectSurface(events, prune, dateAnchorTz).map((it) => it.message);
+export function deriveMessages(
+  events: SessionEvent[],
+  prune: PruneConfig = DEFAULT_PRUNE,
+  dateAnchorTz?: number,
+  opts?: ProjectSurfaceOptions,
+): Message[] {
+  return projectSurface(events, prune, dateAnchorTz, opts).map((it) => it.message);
 }

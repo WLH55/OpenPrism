@@ -80,7 +80,10 @@ function foldEvents(
     } else if (event.type === "tool/result") {
       const pending = [...items].reverse().find((i) => i.kind === "receipt" && i.key === `t${event.id}`);
       if (pending && pending.kind === "receipt") {
-        const parsed = parseReceiptContent((event.content ?? []).map((b) => b.text ?? "").join(""));
+        const rawText = typeof event.uiSummary === "string" && event.uiSummary !== ""
+          ? event.uiSummary
+          : (event.content ?? []).map((b) => b.text ?? "").join("");
+        const parsed = parseReceiptContent(rawText);
         pending.ok = !event.isError;
         pending.text = parsed.text || (event.isError ? "失败" : "完成");
         if (parsed.artifacts.length > 0) pending.artifacts = parsed.artifacts;
@@ -472,7 +475,10 @@ export function Chat({
         setItems((prev) =>
           prev.map((item) => {
             if (!(item.kind === "receipt" && (item.key === `live-${event.id}` || item.key === `t${event.id}`))) return item;
-            const parsed = parseReceiptContent((event.content ?? []).map((b) => b.text ?? "").join(""));
+            const rawText = typeof event.uiSummary === "string" && event.uiSummary !== ""
+              ? event.uiSummary
+              : (event.content ?? []).map((b) => b.text ?? "").join("");
+            const parsed = parseReceiptContent(rawText);
             return {
               ...item,
               ok: !event.isError,

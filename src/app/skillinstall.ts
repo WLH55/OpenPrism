@@ -311,9 +311,15 @@ export class SkillInstaller {
           required: ["exit_code", "stdout"],
           properties: { exit_code: { type: "number" }, stdout: { type: "string" }, stderr: { type: "string" } },
         },
-        render: (_args, value) => [
-          { type: "text", text: `exit=${(value as { exit_code?: number }).exit_code ?? "?"} ${(value as { stdout?: string }).stdout ?? ""}`.slice(0, 200) },
-        ],
+        render: (_args, value) => {
+          const v = value as { exit_code?: number; stdout?: string; stderr?: string };
+          const parts = [`exit_code=${v.exit_code ?? "?"}`];
+          if ((v.stdout ?? "") !== "") parts.push(v.stdout!);
+          if ((v.stderr ?? "") !== "") parts.push(`--- stderr ---\n${v.stderr!}`);
+          return [{ type: "text", text: parts.join("\n") }];
+        },
+        renderForUi: (_args, value) =>
+          `exit=${(value as { exit_code?: number }).exit_code ?? "?"} ${(value as { stdout?: string }).stdout ?? ""}`.slice(0, 200),
       },
       async execute(args) {
         const command = String((args as { command?: string })?.command ?? "");

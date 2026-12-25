@@ -15,6 +15,8 @@ export interface ToolRunOutcome {
   isError: boolean;
   content: ContentBlock[];
   code?: string;
+  /** 前端回执气泡简洁摘要（绝不投影给模型，遵守铁律 2） */
+  uiSummary?: string;
 }
 
 interface RunOneResult extends ToolRunOutcome {
@@ -102,11 +104,24 @@ async function runOne(call: ToolCallBlock, deps: RunToolCallsDeps): Promise<RunO
     if (deps.signal.aborted) {
       return errorOutcome(call.id, "ABORTED_BEFORE_DISPATCH", "Error: tool call aborted before dispatch");
     }
+    // 入参 JSON 解析失败标记（Phase 3 流式透传，与 arguments 分离）与执行前 Schema 预校验（2026-12-25 Phase 2）
+    if (call.parseError !== undefined) {
+      return errorOutcome(
+        call.id,
+        "TOOL_ARGS_PARSE_ERROR",
+        `Error: malformed arguments JSON for "${call.name}": ${call.parseError}`,
+      );
+    }
+    const normalizedArgs = call.arguments ?? {};
+    const argViolation = validateAgainstJsonSchema(normalizedArgs, def.parameters);
+    if (argViolation) {
+      return errorOutcome(call.id, "TOOL_ARGS_INVALID", `Error: invalid arguments for "${call.name}": ${argViolation}`);
+    }
     const { signal, race, cleanup, isTimeout, isAbort } = armTimeout(deps.signal, def.timeoutMs);
     let value: unknown;
     try {
       // 工具体即使完全无视信号，也会被超时/取消竞速截断（硬保证，不只靠协作式取消）
-      value = await Promise.race([def.execute(call.arguments, { signal, env: deps.env }), race]);
+      value = await Promise.race([def.execute(normalizedArgs, { signal, env: deps.env }), race]);
     } catch (error) {
       if (isTimeout(error) && !deps.signal.aborted) {
         return errorOutcome(
@@ -134,6 +149,15 @@ async function runOne(call: ToolCallBlock, deps: RunToolCallsDeps): Promise<RunO
     } catch (error) {
       return errorOutcome(call.id, "TOOL_RENDER_FAILED", `Error: tool render failed: ${String((error as Error)?.message ?? error)}`);
     }
+    let uiSummary: string | undefined;
+    if (def.output.renderForUi) {
+      try {
+        const rendered = def.output.renderForUi(call.arguments, value);
+        if (rendered !== "") uiSummary = rendered;
+      } catch {
+        // UI 摘要失败不影响模型可见结果
+      }
+    }
     let concluded = false;
     try {
       concluded = def.concludeTurn?.() === true;
@@ -144,6 +168,7 @@ async function runOne(call: ToolCallBlock, deps: RunToolCallsDeps): Promise<RunO
       id: call.id,
       isError: false,
       content: blocks,
+      ...(uiSummary !== undefined ? { uiSummary } : {}),
       concluded,
     };
   } catch (error) {

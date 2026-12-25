@@ -10,7 +10,9 @@
     "dev:server": "tsx watch src/app/main.ts",
     "dev:web": "pnpm --dir web dev",
     "build:web": "pnpm --dir web build",
-    "start": "tsx src/app/main.ts"
+    "build:server": "esbuild src/app/main.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/server.mjs",
+    "start": "tsx src/app/main.ts",
+    "start:prod": "node dist/server.mjs"
   },
   "devDependencies": {
     "@types/busboy": "^1.5.5",

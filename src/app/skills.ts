@@ -220,14 +220,19 @@ export function createLoadSkillTool(deps: {
   /** 装配期伙伴绑定的技能 id 集：未绑定就绪技能在此拒绝（绑定才可用，2026-10-21） */
   allowedSkillIds: ReadonlySet<string>;
 }): AppTool {
+  const LOAD_BODY_MAX_CHARS = 12_000;
   return {
     name: "load_skill",
     domain: "skill",
+    timeoutMs: 10_000,
     description: "载入某个已安装技能的完整内容（目录只给了摘要，正文用这个工具拿）；返回正文与捆绑文件清单。",
     parameters: {
       type: "object",
       required: ["name"],
-      properties: { name: { type: "string", description: "技能名（目录层里的 name）" } },
+      properties: {
+        name: { type: "string", description: "技能名（目录层里的 name）" },
+        skill_name: { type: "string", description: "name 的别名（可选）" },
+      },
     },
     output: {
       schema: {
@@ -238,10 +243,23 @@ export function createLoadSkillTool(deps: {
           files: { type: "array", items: { type: "string" } },
         },
       },
-      render: (_args, value) => [{ type: "text", text: ((value as { body: string }).body ?? "").slice(0, 500) }],
+      render: (_args, value) => {
+        const v = value as { body: string; files?: string[] };
+        const raw = v.body ?? "";
+        const body = raw.length > LOAD_BODY_MAX_CHARS ? `${raw.slice(0, LOAD_BODY_MAX_CHARS)}\n…［正文超长已截断至 ${LOAD_BODY_MAX_CHARS} 字，共 ${raw.length} 字］` : raw;
+        const files = v.files ?? [];
+        const fileSection = files.length > 0 ? `\n\n〔捆绑文件清单（${files.length} 个，可用 read_skill_file 读取）〕\n${files.map((f) => `- ${f}`).join("\n")}` : "";
+        return [{ type: "text", text: `${body}${fileSection}` }];
+      },
+      renderForUi: (args, value) => {
+        const name = String((args as { name?: string; skill_name?: string })?.name ?? (args as { skill_name?: string })?.skill_name ?? "");
+        const count = (value as { files?: string[] }).files?.length ?? 0;
+        return `已载入技能${name ? `「${name}」` : ""}${count > 0 ? `（含 ${count} 个捆绑文件）` : ""}`;
+      },
     },
     async execute(args) {
-      const name = String((args as { name?: string })?.name ?? "");
+      const input = (args as { name?: string; skill_name?: string }) ?? {};
+      const name = String(input.name ?? input.skill_name ?? "");
       const metas = await deps.store.list(deps.uid);
       const hit = metas.find((m) => m.name === name);
       if (!hit) throw new Error(`技能 "${name}" 未安装`);
@@ -255,12 +273,13 @@ export function createLoadSkillTool(deps: {
         files: [...deps.files.list(deps.uid, hit.id)].sort(),
       };
     },
-    isConcurrencySafe: () => false,
+    isConcurrencySafe: () => true,
   };
 }
 
 /** 单文件读取上限（字符）：捆绑文件是给模型读的参考内容，超限就地报错 */
 export const SKILL_FILE_MAX_CHARS = 200_000;
+const SKILL_FILE_SLICE_MAX_CHARS = 4_000;
 
 export function createReadSkillFileTool(deps: {
   store: SkillStore;
@@ -272,40 +291,74 @@ export function createReadSkillFileTool(deps: {
   return {
     name: "read_skill_file",
     domain: "skill",
+    timeoutMs: 10_000,
     description:
-      "读取已安装技能的捆绑文件内容（load_skill 返回的文件清单里的路径）。路径必须是该技能包内的相对路径。",
+      "读取已安装技能的捆绑文件内容（load_skill 返回的文件清单里的路径），支持按行分页（offset/limit）。",
     parameters: {
       type: "object",
       required: ["skill_name", "path"],
       properties: {
         skill_name: { type: "string", description: "技能名（目录层里的 name）" },
+        name: { type: "string", description: "skill_name 的别名（可选）" },
         path: { type: "string", description: "捆绑文件相对路径（load_skill 返回的 files 列表中的某一项）" },
+        offset: { type: "integer", minimum: 1, description: "起始行号（1-based，默认 1）" },
+        limit: { type: "integer", minimum: 1, maximum: 500, description: "读取行数（默认 200）" },
       },
     },
     output: {
       schema: {
         type: "object",
         required: ["content"],
-        properties: { content: { type: "string" } },
+        properties: {
+          content: { type: "string" },
+          path: { type: "string" },
+          totalLines: { type: "integer" },
+          offset: { type: "integer" },
+          endLine: { type: "integer" },
+          truncated: { type: "boolean" },
+        },
       },
-      render: (_args, value) => [{ type: "text", text: ((value as { content: string }).content ?? "").slice(0, 300) }],
+      render: (_args, value) => {
+        const v = value as { content: string; path?: string; totalLines?: number; offset?: number; endLine?: number; truncated?: boolean };
+        const head = v.path !== undefined ? `〔${v.path} 第 ${v.offset ?? 1}–${v.endLine ?? 1} 行 / 共 ${v.totalLines ?? 1} 行${v.truncated ? "（已截断，可用 offset 续读）" : ""}〕\n` : "";
+        return [{ type: "text", text: `${head}${v.content ?? ""}` }];
+      },
+      renderForUi: (_args, value) => {
+        const v = value as { path?: string; offset?: number; endLine?: number; totalLines?: number };
+        return v.path ? `已读取 ${v.path}（第 ${v.offset ?? 1}–${v.endLine ?? 1}/${v.totalLines ?? 1} 行）` : "已读取技能文件";
+      },
     },
     async execute(args) {
-      const skillName = String((args as { skill_name?: string })?.skill_name ?? "");
-      const path = safeRelPath(String((args as { path?: string })?.path ?? ""));
+      const input = (args as { skill_name?: string; name?: string; path?: string; offset?: number; limit?: number }) ?? {};
+      const skillName = String(input.skill_name ?? input.name ?? "");
+      const path = safeRelPath(String(input.path ?? ""));
       const metas = await deps.store.list(deps.uid);
       const hit = metas.find((m) => m.name === skillName);
       if (!hit) throw new Error(`技能 "${skillName}" 未安装`);
       if (!deps.allowedSkillIds.has(hit.id)) throw new Error(`技能 "${skillName}" 未绑定到当前伙伴`);
       if (!skillVisible(hit)) throw new Error(`技能 "${skillName}" 当前不可用`);
       const listed = deps.files.list(deps.uid, hit.id);
-      if (!listed.includes(path)) throw new Error(`文件 "${path}" 不在该技能包里（可用文件见 load_skill 返回的 files）`);
-      const content = deps.files.read(deps.uid, hit.id, path);
-      if (content.length > SKILL_FILE_MAX_CHARS) {
-        throw new Error(`文件 "${path}" ${content.length} 字符超过 ${SKILL_FILE_MAX_CHARS} 上限，无法载入上下文`);
+      if (!listed.includes(path)) {
+        const avail = listed.slice(0, 20).join("、");
+        throw new Error(`文件 "${path}" 不在该技能包里${avail ? `（可用文件：${avail}）` : ""}`);
       }
-      return { content };
+      const full = deps.files.read(deps.uid, hit.id, path);
+      if (full.length > SKILL_FILE_MAX_CHARS) {
+        throw new Error(`文件 "${path}" ${full.length} 字符超过 ${SKILL_FILE_MAX_CHARS} 上限，无法载入上下文`);
+      }
+      const lines = full.split("\n");
+      const offset = Math.max(1, Number(input.offset ?? 1));
+      const limit = Math.min(500, Math.max(1, Number(input.limit ?? 200)));
+      const slicedLines = lines.slice(offset - 1, offset - 1 + limit);
+      let content = slicedLines.join("\n");
+      let truncated = offset - 1 + limit < lines.length;
+      if (content.length > SKILL_FILE_SLICE_MAX_CHARS) {
+        content = content.slice(0, SKILL_FILE_SLICE_MAX_CHARS);
+        truncated = true;
+      }
+      const endLine = Math.min(lines.length, offset - 1 + slicedLines.length);
+      return { content, path, totalLines: lines.length, offset, endLine, truncated };
     },
-    isConcurrencySafe: () => false,
+    isConcurrencySafe: () => true,
   };
 }

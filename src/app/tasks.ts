@@ -88,16 +88,16 @@ export function cronMatches(expr: string, date: Date): boolean {
   const hour = parseField(fields[1]!, 0, 23);
   const dayOfMonth = parseField(fields[2]!, 1, 31);
   const month = parseField(fields[3]!, 1, 12);
-  // 周日归一到 7（cron 的 0 与 7 同义）
-  const weekdayField = fields[4]!.split(",").map((part) => (part === "0" ? "7" : part)).join(",");
-  const weekday = parseField(weekdayField, 0, 7);
-  const day = date.getUTCDay() === 0 ? 7 : date.getUTCDay();
+  // 周日兼容 0 与 7（含 0-2、0-6/2、*/2 等范围/步长写法）
+  const weekday = parseField(fields[4]!, 0, 7);
+  const jsDay = date.getUTCDay();
+  // dom 与 dow 沿用 AND 语义
   return (
     minute(date.getUTCMinutes()) &&
     hour(date.getUTCHours()) &&
     dayOfMonth(date.getUTCDate()) &&
     month(date.getUTCMonth() + 1) &&
-    weekday(day)
+    (weekday(jsDay) || (jsDay === 0 && weekday(7)))
   );
 }
 
@@ -200,13 +200,41 @@ export function nextDue(trigger: TaskTrigger, fromTs: number, tz: number): numbe
       return null;
     }
     case "cron": {
-      cronMatches(trigger.expr, new Date(fromTs + tz * 60000)); // 语法校验（抛错）
-      // 逐分钟前进（当地时区），上限 2 年
-      let cursor = Math.floor((fromTs + tz * 60000) / 60000) * 60000;
-      const limit = fromTs + 2 * 365 * 86400000;
-      while (cursor <= limit) {
-        if (cronMatches(trigger.expr, new Date(cursor))) return cursor - tz * 60000;
-        cursor += 60000;
+      const fields = trigger.expr.trim().split(/\s+/);
+      if (fields.length !== 5) throw new Error(`cron 需要 5 段（分 时 日 月 周），收到 ${fields.length} 段`);
+      const matchMin = parseField(fields[0]!, 0, 59);
+      const matchHour = parseField(fields[1]!, 0, 23);
+      const matchDom = parseField(fields[2]!, 1, 31);
+      const matchMonth = parseField(fields[3]!, 1, 12);
+      const matchWd = parseField(fields[4]!, 0, 7);
+
+      // 字段跳进算法（2026-12-25 Phase 3）：消除 105 万次逐分钟循环 DoS，起点取下一整分钟防同分钟双发
+      const startLocal = Math.floor((fromTs + tz * 60000) / 60000) * 60000 + 60000;
+      const d = new Date(startLocal);
+      const maxYear = d.getUTCFullYear() + 4;
+      while (d.getUTCFullYear() <= maxYear) {
+        if (!matchMonth(d.getUTCMonth() + 1)) {
+          d.setUTCMonth(d.getUTCMonth() + 1, 1);
+          d.setUTCHours(0, 0, 0, 0);
+          continue;
+        }
+        const jsDay = d.getUTCDay();
+        const wdOk = matchWd(jsDay) || (jsDay === 0 && matchWd(7));
+        // dom 与 dow 沿用 AND 语义
+        if (!matchDom(d.getUTCDate()) || !wdOk) {
+          d.setUTCDate(d.getUTCDate() + 1);
+          d.setUTCHours(0, 0, 0, 0);
+          continue;
+        }
+        if (!matchHour(d.getUTCHours())) {
+          d.setUTCHours(d.getUTCHours() + 1, 0, 0, 0);
+          continue;
+        }
+        if (!matchMin(d.getUTCMinutes())) {
+          d.setUTCMinutes(d.getUTCMinutes() + 1, 0, 0);
+          continue;
+        }
+        return d.getTime() - tz * 60000;
       }
       return null;
     }
@@ -289,16 +317,16 @@ function validateTrigger(trigger: TaskTrigger): void {
       if (!Number.isFinite(trigger.at)) throw new Error("once 需要 at（epoch 毫秒）");
       return;
     case "weekly":
-      if (!Array.isArray(trigger.days) || trigger.days.length === 0 || trigger.days.some((d) => d < 1 || d > 7)) {
+      if (!Array.isArray(trigger.days) || trigger.days.length === 0 || trigger.days.some((d) => !Number.isInteger(d) || d < 1 || d > 7)) {
         throw new Error("weekly 需要 days（1=周一 … 7=周日）");
       }
       break;
     case "monthly":
-      if (trigger.day < 1 || trigger.day > 31) throw new Error("monthly 需要 day 1-31");
+      if (!Number.isInteger(trigger.day) || trigger.day < 1 || trigger.day > 31) throw new Error("monthly 需要 day 1-31");
       break;
     case "yearly":
-      if (trigger.month < 1 || trigger.month > 12) throw new Error("yearly 需要 month 1-12");
-      if (trigger.day < 1 || trigger.day > 31) throw new Error("yearly 需要 day 1-31");
+      if (!Number.isInteger(trigger.month) || trigger.month < 1 || trigger.month > 12) throw new Error("yearly 需要 month 1-12");
+      if (!Number.isInteger(trigger.day) || trigger.day < 1 || trigger.day > 31) throw new Error("yearly 需要 day 1-31");
       break;
     case "interval":
       if (!Number.isInteger(trigger.every) || trigger.every < 1) throw new Error("interval 需要 every ≥ 1 的整数");
@@ -308,10 +336,78 @@ function validateTrigger(trigger: TaskTrigger): void {
         throw new Error("interval endTs 需不早于 startTs（epoch 毫秒）");
       }
       break;
-    default:
+    case "daily":
+    case "cron":
       break;
+    default:
+      throw new Error(`未知 trigger.kind：${String((trigger as { kind?: unknown }).kind)}（支持 once | daily | weekly | monthly | yearly | interval | cron）`);
   }
   nextDue(trigger, 0, 0); // time/cron 语法校验（抛错）
+}
+
+/** 把工具传入的当地日期时间串（"YYYY-MM-DD HH:mm" / ISO）或 epoch ms 归一为 epoch 毫秒（免模型心算 13 位毫秒） */
+function parseTriggerTime(raw: unknown, tzOffsetMinutes: number, fieldName: string): number {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (typeof raw === "string") {
+    const text = raw.trim();
+    const local = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(text);
+    if (local) {
+      const y = Number(local[1]);
+      const mo = Number(local[2]) - 1;
+      const d = Number(local[3]);
+      const h = Number(local[4]);
+      const mi = Number(local[5]);
+      const s = Number(local[6] ?? 0);
+      const ms = local[7] !== undefined ? Number(local[7].padEnd(3, "0")) : 0;
+      const check = new Date(Date.UTC(y, mo, d));
+      if (check.getUTCFullYear() !== y || check.getUTCMonth() !== mo || check.getUTCDate() !== d) {
+        throw new Error(`${fieldName} 日期非法：${text}`);
+      }
+      if (h > 23 || mi > 59 || s > 59) throw new Error(`${fieldName} 时刻非法：${text}`);
+      return Date.UTC(y, mo, d, h, mi, s, ms) - tzOffsetMinutes * 60000;
+    }
+    const parsed = Date.parse(text);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  throw new Error(`${fieldName} 需为当地时刻 "YYYY-MM-DD HH:mm" 或 ISO 字符串或 epoch 毫秒`);
+}
+
+function normalizeTaskTrigger(raw: unknown, tzOffsetMinutes: number, now: number): TaskTrigger {
+  if (typeof raw !== "object" || raw === null) throw new Error("trigger 必须是对象");
+  const obj = raw as Record<string, unknown>;
+  const kind = obj.kind;
+  if (kind === "once") {
+    return { kind: "once", at: parseTriggerTime(obj.at, tzOffsetMinutes, "once.at") };
+  }
+  if (kind === "interval") {
+    const startRaw = obj.startAt ?? obj.startTs;
+    const endRaw = obj.endAt ?? obj.endTs;
+    return {
+      kind: "interval",
+      every: Number(obj.every),
+      unit: obj.unit as "minute" | "hour" | "day" | "week" | "month" | "year",
+      ...(typeof obj.time === "string" ? { time: obj.time } : {}),
+      startTs: startRaw !== undefined ? parseTriggerTime(startRaw, tzOffsetMinutes, "interval.startAt") : now,
+      ...(endRaw !== undefined ? { endTs: parseTriggerTime(endRaw, tzOffsetMinutes, "interval.endAt") } : {}),
+    };
+  }
+  return raw as TaskTrigger;
+}
+
+async function resolveTaskId(store: TaskStore, uid: string, rawId: string): Promise<TaskDef> {
+  const input = rawId.trim();
+  if (input === "") throw new Error("taskId 不能为空");
+  const all = await store.list(uid);
+  const exact = all.find((t) => t.id === input);
+  if (exact) return exact;
+  const bare = input.startsWith("task-") ? input.slice(5) : input;
+  const matches = bare.length >= 4 ? all.filter((t) => t.id.startsWith(input)) : [];
+  if (matches.length === 1) return matches[0]!;
+  const candidates = all.slice(0, 5).map((t) => `${t.title}(${t.id})`).join("、");
+  if (matches.length > 1) {
+    throw new Error(`taskId "${rawId}" 匹配到多个任务：${matches.slice(0, 5).map((t) => `${t.title}(${t.id})`).join("、")}`);
+  }
+  throw new Error(`task "${rawId}" 不存在${candidates ? `，当前任务：${candidates}` : "（当前无定时任务）"}`);
 }
 
 // ── 存储 ────────────────────────────────────────────────
@@ -370,14 +466,14 @@ const BUILTIN_TASK_DEFS: ReadonlyArray<{
     builtin: "daily-brief",
     title: "每日简报",
     instruction:
-      "生成今日简报：先用 query_ledger 查 what=today（含 top3），再给出：1) 今日必做三件事与一句话理由；2) 逾期与临近截止的风险；3) 一个今日聚焦建议——从待做计划里挑最值得先动的一件。语气温和，最后提醒可以去 web 端「今天」页看完整视图。收尾时用一句轻松自然的话请用户回一条哪怕一个字的消息（比如「回个‘早’就行」）——用户回复你，微信推送通道才保持畅通（微信限制：约 12 小时无用户回复，机器人无法主动推送）；这句邀请要像朋友顺口一提，不要像免责声明。",
+      "生成今日简报：系统上下文已预注入今日账本快照（含 top3；需要查看计划执行详情或更多历史流水时再调 query_ledger），直接给出：1) 今日必做三件事与一句话理由；2) 逾期与临近截止的风险；3) 一个今日聚焦建议——从待做计划里挑最值得先动的一件。语气温和，最后提醒可以去 web 端「今天」页看完整视图。",
     trigger: { kind: "daily", time: "08:30" },
   },
   {
     builtin: "daily-report",
     title: "每日晚间汇报",
     instruction:
-      "晚间汇报时间。先用 query_ledger 查 what=today，看今天的计划完成情况（已完成/待做/逾期），然后像朋友一样向用户汇报今天的完成度：完成了的给一句具体的肯定；还没做的问一句——是打算今晚补上，还是今天就到这（要跳过哪条说一声，可以帮用户取消）；最后问一句今天有没有想记下来的事（心情、开销、进展都可以），用户回复后照常记入账本。语气平实，不说教。补充：如果用户最近一两天都没回过消息，温和地提一句「回我一条消息，之后我才能继续把提醒推给你」（微信限制：约 12 小时无回复后机器人无法主动推送）——只提一次，不重复说教。",
+      "晚间汇报时间。系统上下文已预注入今日账本快照（需要明细再调 query_ledger），看今天的计划完成情况（已完成/待做/逾期），然后像朋友一样向用户汇报今天的完成度：完成了的给一句具体的肯定；还没做的问一句——是打算今晚补上，还是今天就到这（要跳过哪条说一声，可以帮用户取消）；最后问一句今天有没有想记下来的事（心情、开销、进展都可以），用户回复后照常记入账本。语气平实，不说教。",
     trigger: { kind: "daily", time: "20:00" },
   },
   {
@@ -588,6 +684,8 @@ export class TaskStore {  constructor(private deps: TaskStoreDeps) {}
 
 export interface SchedulerDeps {
   uids(): string[];
+  /** 可选准入判定（2026-12-25 Phase 1）：跳过未配置模型的用户，避免无效 failed 刷爆 task_runs */
+  canRunUid?(uid: string): boolean | Promise<boolean>;
   tasks: TaskStore;
   runTask(uid: string, task: TaskDef, run: TaskRunTrigger): Promise<void>;
   now(): number;
@@ -637,6 +735,7 @@ export class Scheduler {
     // 分发即推 lastRun；组内串行保推送归属，组间并行提吞吐（2026-11-10 分组并发）
     const groups = new Map<string, { uid: string; task: TaskDef; due: number }[]>();
     for (const uid of this.deps.uids()) {
+      if (this.deps.canRunUid && !(await this.deps.canRunUid(uid))) continue;
       const tasks = await this.deps.tasks.list(uid);
       for (const task of tasks) {
         if (!task.enabled) continue;
@@ -706,37 +805,33 @@ export interface TaskToolsDeps {
   now(): number;
   /** 用户本地时区偏置（评审 2026-09-29 #17）：agent 建任务的触发时刻按用户钟面解释，缺省取进程本地 */
   tzOffsetMinutes?: number;
-  /** 微信绑定状态源（A4，2026-10-06）：设 wechat 渠道时工具结果回报绑定真相，模型不再猜「绑没绑」；缺省不回报（测试/旧装配兼容） */
-  wechatStatus?: (uid: string) => { bound: boolean; state: "active" | "expired"; lastMsgTs?: number };
+  /** 微信绑定状态源（A4，2026-10-06；2026-12-25 切企业微信插件）：设 wechat 渠道时工具结果回报绑定真相 */
+  wechatStatus?: (uid: string) => { bound: boolean; state: "active" | "disabled" };
 }
 
 export function createTaskTools(deps: TaskToolsDeps): AppTool[] {
   /** 微信绑定真相（A4）：工具结果附加字段——模型可见、进会话日志（model-visible means logged） */
   const wechatBindResult = ():
-    | { state: "active" | "expired" | "unbound"; lastMsgMinutesAgo?: number; note: string }
+    | { state: "active" | "disabled" | "unbound"; note: string }
     | undefined => {
     if (deps.wechatStatus === undefined) return undefined;
     const st = deps.wechatStatus(deps.uid);
     if (!st.bound) {
-      return { state: "unbound", note: "用户尚未绑定微信机器人——提醒用户到 web「IM 通道」页扫码绑定；绑定前 wechat 渠道到点只落站内" };
+      return { state: "unbound", note: "用户尚未配置企业微信插件通道——提醒用户到 web「IM 通道」页配置；配置前 wechat 渠道到点只落站内" };
     }
-    if (st.state === "expired") {
-      return { state: "expired", note: "微信绑定已过期——提醒用户到「IM 通道」页重新扫码，否则推送收不到" };
+    if (st.state === "disabled") {
+      return { state: "disabled", note: "微信通道当前已停用——提醒用户到「IM 通道」页重新开启，否则推送收不到" };
     }
-    if (st.lastMsgTs === undefined) {
-      return { state: "active", note: "已绑定，但用户从没在微信里发过消息——主动推送需要用户消息的上下文，引导用户先给机器人发一条" };
-    }
-    const minutesAgo = Math.round((deps.now() - st.lastMsgTs) / 60_000);
     return {
       state: "active",
-      lastMsgMinutesAgo: minutesAgo,
-      note: `已绑定微信（用户上次回消息在 ${minutesAgo} 分钟前；微信要求约 12 小时内有用户回复才允许机器人主动推送，超时后需用户回一句话恢复）`,
+      note: "已配置企业微信插件通道，定时提醒可稳定直达个人微信（无 12 小时断联限制）",
     };
   };
 
   const createTask: AppTool = {
     name: "create_task",
     domain: "task",
+    timeoutMs: 5_000,
     description: "为用户创建一个定时任务（提醒/定时检查）。触发时刻用结构化字段，解析不了就问用户，不要猜。",
     parameters: {
       type: "object",
@@ -744,10 +839,10 @@ export function createTaskTools(deps: TaskToolsDeps): AppTool[] {
       properties: {
         title: { type: "string" },
         instruction: { type: "string", description: "每次到点投给智能体的自然语言指令" },
-        notifyChannel: { type: "string", description: "通知渠道：inapp 站内（默认）| wechat 微信机器人（绑定状态会在工具结果里回报，不要自行猜测绑没绑）" },
+        notifyChannel: { type: "string", enum: ["inapp", "wechat"], description: "通知渠道：inapp 站内（默认）| wechat 微信机器人（绑定状态会在工具结果里回报，不要自行猜测绑没绑）" },
         trigger: {
           type: "object",
-          description: '时刻按用户当地钟面解释（如用户说"明早 8 点"就填 08:00，系统按用户时区调度）。如 {"kind":"daily","time":"23:00"} / {"kind":"weekly","days":[1,3],"time":"08:00"} / {"kind":"interval","every":2,"unit":"day","time":"09:00","startTs":epoch毫秒}（自定义重复，unit: minute|hour|day|week|month|year，minute/hour 不带 time，可选 endTs） / {"kind":"once","at":epoch毫秒} / {"kind":"cron","expr":"0 9 * * *"}',
+          description: '时刻按用户当地钟面解释（免心算毫秒）。如 {"kind":"daily","time":"23:00"} / {"kind":"weekly","days":[1,3],"time":"08:00"} / {"kind":"interval","every":2,"unit":"day","time":"09:00","startAt":"2026-12-26 09:00"}（unit: minute|hour|day|week|month|year，startAt 缺省为现在，可选 endAt） / {"kind":"once","at":"2026-12-26 08:00"} / {"kind":"cron","expr":"0 9 * * *"}',
         },
       },
     },
@@ -763,22 +858,23 @@ export function createTaskTools(deps: TaskToolsDeps): AppTool[] {
           v.wechatBind === undefined
             ? ""
             : v.wechatBind.state === "active"
-              ? "；微信渠道：已绑定"
-              : v.wechatBind.state === "expired"
-                ? "；微信渠道：绑定已过期，需重新扫码"
-                : "；微信渠道：用户尚未绑定微信机器人";
+              ? "；微信渠道：已配置企业微信插件"
+              : v.wechatBind.state === "disabled"
+                ? "；微信渠道：已停用，需到 IM 通道页开启"
+                : "；微信渠道：用户尚未配置企业微信插件通道";
         return [{ type: "text", text: `已建定时任务（${v.taskId}）${bind}` }];
       },
     },
     async execute(args) {
-      const input = (args ?? {}) as { title?: string; instruction?: string; trigger?: TaskTrigger; notifyChannel?: string };
+      const input = (args ?? {}) as { title?: string; instruction?: string; trigger?: unknown; notifyChannel?: string };
+      const tzMin = deps.tzOffsetMinutes ?? -new Date().getTimezoneOffset();
       const task = await deps.store.create(deps.uid, {
         title: String(input.title ?? ""),
         instruction: String(input.instruction ?? ""),
-        trigger: input.trigger as TaskTrigger,
+        trigger: normalizeTaskTrigger(input.trigger, tzMin, deps.now()),
         ...(input.notifyChannel === "wechat" || input.notifyChannel === "inapp" ? { notifyChannel: input.notifyChannel } : {}),
         // 触发时刻按用户钟面解释（评审 #17）：会话注入 tz，不再落 UTC 缺省导致"明早 8 点"变 16:30
-        tzOffsetMinutes: deps.tzOffsetMinutes ?? -new Date().getTimezoneOffset(),
+        tzOffsetMinutes: tzMin,
       });
       const wechatBind = input.notifyChannel === "wechat" ? wechatBindResult() : undefined;
       return { taskId: task.id, ...(wechatBind !== undefined ? { wechatBind } : {}) };
@@ -789,6 +885,7 @@ export function createTaskTools(deps: TaskToolsDeps): AppTool[] {
   const queryTasks: AppTool = {
     name: "query_tasks",
     domain: "task",
+    timeoutMs: 5_000,
     description: "查用户的定时任务列表：id、标题、触发、启用态、下次到点、通知渠道（站内 inapp | 微信 wechat）。用户问「我有哪些提醒」「那个任务还在吗」「简报是走微信还是站内」就用它。",
     parameters: {
       type: "object",
@@ -799,21 +896,40 @@ export function createTaskTools(deps: TaskToolsDeps): AppTool[] {
     output: {
       schema: { type: "object", required: ["tasks"], properties: { tasks: { type: "array" } } },
       render: (_args, value) => {
+        const tzMin = deps.tzOffsetMinutes ?? -new Date().getTimezoneOffset();
+        const tasks = (value as { tasks: { id: string; title: string; instruction?: string; trigger: TaskTrigger; builtin?: string; notifyChannel?: string; enabled?: boolean; nextDueAt?: number }[] }).tasks ?? [];
+        if (tasks.length === 0) return [{ type: "text", text: "没有定时任务" }];
+        const lines = tasks.map((t) => {
+          const tags: string[] = [];
+          if (t.builtin !== undefined) tags.push("内置");
+          tags.push(t.notifyChannel === "wechat" ? "wechat" : "inapp");
+          if (t.enabled === false) tags.push("停用");
+          let trig = "";
+          try {
+            trig = describeTrigger(t.trigger, tzMin);
+          } catch {
+            trig = JSON.stringify(t.trigger);
+          }
+          const next = t.nextDueAt !== undefined ? `，下次 ${formatLocal(t.nextDueAt, tzMin)}` : "";
+          const instr = t.instruction ? `｜${t.instruction.replace(/\s+/g, " ").slice(0, 120)}` : "";
+          return `- ${t.id}｜${t.title}（${tags.join("·")}）｜${trig}${next}${instr}`;
+        });
+        return [{ type: "text", text: `共 ${tasks.length} 个定时任务：\n${lines.join("\n")}` }];
+      },
+      renderForUi: (_args, value) => {
         const tasks = (value as { tasks: { title: string; builtin?: string; notifyChannel?: string; enabled?: boolean }[] }).tasks ?? [];
-        const text =
-          tasks.length === 0
-            ? "没有定时任务"
-            : `共 ${tasks.length} 个：${tasks
-                .map((t) => {
-                  const tags: string[] = [];
-                  if (t.builtin !== undefined) tags.push("内置");
-                  if (t.notifyChannel === "wechat") tags.push("微信推送");
-                  else tags.push("站内通知");
-                  if (t.enabled === false) tags.push("已停用");
-                  return `${t.title}（${tags.join("·")}）`;
-                })
-                .join("；")}`;
-        return [{ type: "text", text }];
+        return tasks.length === 0
+          ? "没有定时任务"
+          : `共 ${tasks.length} 个：${tasks
+              .map((t) => {
+                const tags: string[] = [];
+                if (t.builtin !== undefined) tags.push("内置");
+                if (t.notifyChannel === "wechat") tags.push("微信推送");
+                else tags.push("站内通知");
+                if (t.enabled === false) tags.push("已停用");
+                return `${t.title}（${tags.join("·")}）`;
+              })
+              .join("；")}`;
       },
     },
     async execute(args) {
@@ -850,6 +966,7 @@ export function createTaskTools(deps: TaskToolsDeps): AppTool[] {
   const updateTask: AppTool = {
     name: "update_task",
     domain: "task",
+    timeoutMs: 5_000,
     description: "修改定时任务：启停（enabled）、改标题/指令/触发时刻。taskId 从 query_tasks 拿。",
     parameters: {
       type: "object",
@@ -859,7 +976,7 @@ export function createTaskTools(deps: TaskToolsDeps): AppTool[] {
         enabled: { type: "boolean" },
         title: { type: "string" },
         instruction: { type: "string" },
-        notifyChannel: { type: "string", description: "通知渠道：inapp（默认）| wechat（绑定状态会在工具结果里回报，不要自行猜测绑没绑）" },
+        notifyChannel: { type: "string", enum: ["inapp", "wechat"], description: "通知渠道：inapp（默认）| wechat（绑定状态会在工具结果里回报，不要自行猜测绑没绑）" },
         trigger: { type: "object", description: "与 create_task 同格式，整包替换" },
       },
     },
@@ -870,32 +987,45 @@ export function createTaskTools(deps: TaskToolsDeps): AppTool[] {
         properties: { id: { type: "string" }, title: { type: "string" }, enabled: { type: "boolean" }, wechatBind: { type: "object" } },
       },
       render: (_args, value) => {
+        const v = value as { id: string; title: string; enabled: boolean; wechatBind?: { state: string } };
+        const bind =
+          v.wechatBind === undefined
+            ? ""
+            : v.wechatBind.state === "active"
+              ? "；微信渠道：已配置企业微信插件"
+              : v.wechatBind.state === "disabled"
+                ? "；微信渠道：已停用，需到 IM 通道页开启"
+                : "；微信渠道：用户尚未配置企业微信插件通道";
+        return [{ type: "text", text: `已更新任务「${v.title}」(${v.id})（${v.enabled ? "启用" : "停用"}）${bind}` }];
+      },
+      renderForUi: (_args, value) => {
         const v = value as { title: string; enabled: boolean; wechatBind?: { state: string } };
         const bind =
           v.wechatBind === undefined
             ? ""
             : v.wechatBind.state === "active"
-              ? "；微信渠道：已绑定"
-              : v.wechatBind.state === "expired"
-                ? "；微信渠道：绑定已过期，需重新扫码"
-                : "；微信渠道：用户尚未绑定微信机器人";
-        return [{ type: "text", text: `已更新任务「${v.title}」（${v.enabled ? "启用" : "停用"}）${bind}` }];
+              ? "；微信渠道：已配置企业微信插件"
+              : v.wechatBind.state === "disabled"
+                ? "；微信渠道：已停用，需到 IM 通道页开启"
+                : "；微信渠道：用户尚未配置企业微信插件通道";
+        return `已更新任务「${v.title}」（${v.enabled ? "启用" : "停用"}）${bind}`;
       },
     },
     async execute(args) {
-      const input = (args ?? {}) as { taskId?: string; enabled?: boolean; title?: string; instruction?: string; trigger?: TaskTrigger; notifyChannel?: string };
-      if (typeof input.taskId !== "string" || input.taskId === "") throw new Error("taskId 必填（query_tasks 拿）");
+      const input = (args ?? {}) as { taskId?: string; enabled?: boolean; title?: string; instruction?: string; trigger?: unknown; notifyChannel?: string };
+      if (typeof input.taskId !== "string" || input.taskId.trim() === "") throw new Error("taskId 必填（query_tasks 拿）");
+      const resolved = await resolveTaskId(deps.store, deps.uid, input.taskId);
       const patch: Parameters<TaskStore["update"]>[2] = {};
       if (input.enabled !== undefined) patch.enabled = Boolean(input.enabled);
       if (input.title !== undefined) patch.title = String(input.title);
       if (input.instruction !== undefined) patch.instruction = String(input.instruction);
-      if (input.trigger !== undefined) patch.trigger = input.trigger as TaskTrigger;
+      if (input.trigger !== undefined) patch.trigger = normalizeTaskTrigger(input.trigger, resolved.tzOffsetMinutes, deps.now());
       if (input.notifyChannel !== undefined) {
         if (input.notifyChannel !== "inapp" && input.notifyChannel !== "wechat") throw new Error("notifyChannel 只支持 inapp | wechat");
         patch.notifyChannel = input.notifyChannel;
       }
       if (Object.keys(patch).length === 0) throw new Error("至少改一项：enabled / title / instruction / trigger / notifyChannel");
-      const task = await deps.store.update(deps.uid, input.taskId, patch);
+      const task = await deps.store.update(deps.uid, resolved.id, patch);
       const wechatBind = patch.notifyChannel === "wechat" ? wechatBindResult() : undefined;
       return { id: task.id, title: task.title, enabled: task.enabled, ...(wechatBind !== undefined ? { wechatBind } : {}) };
     },
@@ -905,6 +1035,7 @@ export function createTaskTools(deps: TaskToolsDeps): AppTool[] {
   const deleteTask: AppTool = {
     name: "delete_task",
     domain: "task",
+    timeoutMs: 5_000,
     description: "删除定时任务：用户说「这个提醒不要了/别再叫我」时用。删前不必确认服务器，但拿不准用户意图时先问一句。",
     parameters: {
       type: "object",
@@ -916,11 +1047,10 @@ export function createTaskTools(deps: TaskToolsDeps): AppTool[] {
       render: (_args, value) => [{ type: "text", text: `已删除任务「${(value as { deleted: string }).deleted}」` }],
     },
     async execute(args) {
-      const taskId = String((args as { taskId?: string } | undefined)?.taskId ?? "");
+      const taskId = String((args as { taskId?: string } | undefined)?.taskId ?? "").trim();
       if (taskId === "") throw new Error("taskId 必填（query_tasks 拿）");
-      const hit = (await deps.store.list(deps.uid)).find((t) => t.id === taskId);
-      if (!hit) throw new Error(`task "${taskId}" 不存在，先用 query_tasks 查`);
-      await deps.store.remove(deps.uid, taskId);
+      const hit = await resolveTaskId(deps.store, deps.uid, taskId);
+      await deps.store.remove(deps.uid, hit.id);
       return { deleted: hit.title };
     },
     isConcurrencySafe: () => false,

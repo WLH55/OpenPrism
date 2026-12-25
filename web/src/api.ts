@@ -58,6 +58,7 @@ export interface TodayPlanView {
   /** 今天完成的确定性标记（评审 #14）：周期型=今日打过卡；deadline 型=最新完成打卡在今天（上周完成的里程碑 state=done 但 doneToday=false） */
   doneToday?: boolean;
   /** 习惯计划（2026-09-30）：配额与当前周期进度，成对出现——day=今日打卡次数；week/month/year=本期不同本地日数 */
+  weekdays?: number[];
   timesPerPeriod?: number;
   periodCount?: number;
   /** 执行内容（2026-10-17 计划执行内容存储与AI读取）：有标记可展开；HTTP 面带全文，AI 面只标记 */
@@ -127,6 +128,7 @@ export interface SessionEventLoose {
   args?: unknown;
   isError?: boolean;
   code?: string;
+  uiSummary?: string;
   content?: BlockLoose[];
   reason?: string;
   /** request/header 事件：本回合实际请求的模型 id（2026-10-19 模型身份可见性） */
@@ -143,6 +145,7 @@ export interface LiveEventLoose {
   name?: string;
   isError?: boolean;
   content?: BlockLoose[];
+  uiSummary?: string;
   code?: string;
   reason?: string;
   error?: string;
@@ -252,7 +255,7 @@ export const api = {
   // ── 计划（2026-09-30 目标层级下线）：UI 建计划入口随 Plans 页移除，创建走对话（agent 工具，同一账本） ──
   /** UI 修订计划（2026-09-29）：与 update_plan 工具同源（mergePlanUpdate）——追加新版本+void 旧记录，planId 稳定。
    *  details（2026-10-17 执行内容）：不传=保持、空白串=清除、非空=设置 */
-  updatePlan: (planId: string, patch: { title?: string; scope?: string; due?: string; ndays?: number; details?: string }) =>
+  updatePlan: (planId: string, patch: { title?: string; scope?: string; due?: string; ndays?: number; details?: string; weekdays?: number[] }) =>
     request<{ ok: boolean; planId: string; title: string }>(`/api/plans/${encodeURIComponent(planId)}`, {
       method: "PUT",
       body: JSON.stringify(patch),
@@ -525,6 +528,8 @@ export interface MemoryItemLoose {
   invalidAt?: number;
   supersededBy?: string;
   expiresAt?: number;
+  slotKey?: string;
+  stateStatus?: string;
   useCount: number;
 }
 export interface TaskRunLoose {
@@ -595,25 +600,39 @@ export const api4 = {
   unarchiveCategory: (name: string) => request<{ archived: string[] }>("/api/panels/unarchive", { method: "POST", body: JSON.stringify({ name }) }),
 };
 
-// ── 微信桥（2026-09-27）：iLink 扫码绑定 ──────────────────
-export interface WechatBindState {
-  bound: boolean;
-  state: "active" | "expired";
-  ilinkBotId?: string;
-  /** 上次用户消息时刻（ms；2026-10-06 健康度）——缺省 = 绑定后从未对话，主动推送不可用 */
-  lastMsgTs?: number;
+// ── 企业微信自建应用（微信插件）唯一微信双向通道（2026-12-25 Phase 1） ──
+export interface WecomConfigView {
+  configured: boolean;
+  enabled: boolean;
+  corpId?: string;
+  agentId?: number;
+  allowUser?: string;
+  hasSecret: boolean;
+  hasToken: boolean;
+  hasAesKey: boolean;
+  callbackPath: string;
+  lastInboundTs?: number;
+  lastPushTs?: number;
+  lastPushErr?: string;
+}
+
+export interface WecomSaveInput {
+  corpId: string;
+  agentId: number;
+  secret?: string;
+  token?: string;
+  encodingAesKey?: string;
+  allowUser: string;
+  enabled?: boolean;
 }
 
 export const apiIm = {
-  /** 申请登录二维码（content = 要编码成二维码图形的 URL——真机实证它本身不是图片，前端用 QR 组件渲染） */
-  bindQRCode: () => request<{ qrcode: string; content: string }>("/api/wechat/bind/qrcode", { method: "POST" }),
-  /** 扫码状态长轮询（~35s 一轮；confirmed 即完成绑定） */
-  bindStatus: (qrcode: string) => request<{ status: "wait" | "scaned" | "confirmed" | "expired" }>(`/api/wechat/bind/status?qrcode=${encodeURIComponent(qrcode)}`),
-  bindState: () => request<WechatBindState>("/api/wechat/bind"),
-  unbind: () => request<{ ok: boolean }>("/api/wechat/bind", { method: "DELETE" }),
-  /** 「微信对话」会话当前绑定的伙伴（2026-09-28 增补）：null = 默认助手 */
-  bindAgentState: () => request<{ agentId: string | null }>("/api/wechat/bind/agent"),
-  /** 切换伙伴（null = 默认助手）；web 与微信同一会话，同步生效 */
+  getConfig: () => request<WecomConfigView>("/api/wecom/config"),
+  saveConfig: (input: WecomSaveInput) =>
+    request<WecomConfigView>("/api/wecom/config", { method: "PUT", body: JSON.stringify(input) }),
+  deleteConfig: () => request<{ ok: boolean }>("/api/wecom/config", { method: "DELETE" }),
+  testSend: () => request<{ ok: boolean }>("/api/wecom/test", { method: "POST" }),
+  bindAgentState: () => request<{ agentId: string | null }>("/api/wecom/agent"),
   bindAgent: (agentId: string | null) =>
-    request<{ ok: boolean }>("/api/wechat/bind/agent", { method: "PUT", body: JSON.stringify({ agentId }) }),
+    request<{ ok: boolean }>("/api/wecom/agent", { method: "PUT", body: JSON.stringify({ agentId }) }),
 };

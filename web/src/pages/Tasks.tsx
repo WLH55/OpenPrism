@@ -573,8 +573,8 @@ export function Tasks({ unread, onUnreadChange }: { unread: number; onUnreadChan
     void reload().catch(() => undefined);
     void api2.listAgents().then(setAgents).catch(() => undefined);
     void apiIm
-      .bindState()
-      .then((state) => setWechatBound(state.bound && state.state === "active"))
+      .getConfig()
+      .then((cfg) => setWechatBound(cfg.configured && cfg.enabled))
       .catch(() => undefined);
   }, [reload]);
 
@@ -785,7 +785,7 @@ export function Tasks({ unread, onUnreadChange }: { unread: number; onUnreadChan
               <option value="wechat">通知渠道：微信机器人（站内 + 微信推送）</option>
             </select>
             {notifyChannel === "wechat" && !wechatBound && (
-              <p className="mt-1 text-xs text-warm">还没绑定微信机器人——到菜单「IM 通道」扫码绑定前，到点只发站内。</p>
+              <p className="mt-1 text-xs text-warm">还没配置或启用企业微信插件——到菜单「IM 通道」配置前，到点只发站内。</p>
             )}
           </div>
           {/* 调度选择器（创建/编辑共用组件，2026-09-30 任务编辑）：模板套用后 schedKey 重挂回显模板时刻 */}

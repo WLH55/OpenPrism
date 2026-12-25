@@ -69,8 +69,8 @@ _Avoid_: 速率限制、配额
 _Avoid_: 重试次数（内存计数意）
 
 **思维链（Reasoning）**:
-reasoning 模型在正文之前输出的思考过程，随 assistant 消息落日志、经活体流增量下发；只用于展示，绝不回传模型（wire 映射剔除、压力计量不计）。
-_Avoid_: 思考过程、reasoning_content（厂商字段名）
+reasoning 模型在正文之前输出的思考过程，随 assistant 消息落日志、经活体流增量下发；跨回合不回传，仅在同 Turn 工具循环（DeepSeek/GLM/thinking=true）回传 `reasoning_content` 保推理连贯，压力计量默认按输出保守封顶。
+_Avoid_: 思考过程
 
 ## App
 
@@ -141,5 +141,9 @@ _Avoid_: 分组、文件夹、工作区
 _Avoid_: 小组件、插件、仪表盘（泛指时）
 
 **长期记忆（Memory）**:
-跨会话、跨智能体共享的关于用户本人的持久事实。条目式（2026-09-10 WeKnora 化）：每条独立成行，kind（画像/偏好/事实/任务）× status（生效中/待确认/已被更新/已归档）× origin（显式/后台/手动）生命周期；矛盾用 supersede 链不删除；用户删除走墓碑（指纹防复活）；推断只进待确认永不注入。对话后约 90s 后台提取（决策制 add/update/delete），每晚整理；注入 = 常驻块 + 按当前话题的词法情境召回（<user_memory> 信封）；模型写入 = save_preference / search_memory 两工具。
+跨会话、跨智能体共享的关于用户本人的持久事实。条目式三态模型（2026-12-25 重构）：kind（画像/偏好/事实/任务/兴趣/状态）× status（生效中/待确认/已被更新/已归档）× origin（显式/后台/手动）；仅单值槽位（`slot_key`）与 `state` 允许覆写，同主题多 `fact` 并存；`state` 默认 14 天 TTL 到期归档；矛盾用 supersede 链不删除；用户删除/结束状态走墓碑防复活；推断只进待确认且绝不覆盖生效条目，`manual`/`explicit`/`interest` 全路径免疫。仅从用户真实对话提取（已切断账本/任务/助手自激回声）；检索 = Node 22 原生 SQLite FTS5 BM25 + 停用词过滤 + 门控向量校准融合 + 会话级 Sticky Query；常驻池溢出项降级进情境候选池（0% 盲区）；模型工具 = `save_preference` / `search_memory` / `manage_memory`。
 _Avoid_: 上下文、会话历史（指本概念时）、L1/L2/L3 三层（已废弃的旧机制）
+
+**企业微信插件通道（WeCom Bridge）**:
+替代逆向 iLink 长轮询的唯一官方微信双向入口（`src/app/wecom.ts`，原生 `node:crypto` WXBizMsgCrypt 零外部依赖）。复用既有 `wechat:<uid>` 固定会话（保留完整历史）与 `notify_channel="wechat"` 任务配置，个人微信关注企业微信「微信插件」即可在同一聊天框 24/7 收发文字/语音/图片/文件并永不断联接收定时提醒。
+_Avoid_: iLink 长轮询、12 小时保活、双微信通道 Failover
