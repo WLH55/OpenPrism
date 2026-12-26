@@ -23,7 +23,7 @@ import { McpRegistry } from "./mcp";
 import { MemoryStore } from "./memory";
 import { MemoryExtractor, migrateLegacyMemory, nightlyDue } from "./memory-extract";
 import { createMemoryVector } from "./memory-vector";
-import { Scheduler, TaskStore, taskTriggerMessage, type TaskDef, type TaskRunTrigger } from "./tasks";
+import { Scheduler, taskDeepLink, TaskStore, taskTriggerMessage, type TaskDef, type TaskRunTrigger } from "./tasks";
 import { NotificationStore } from "./notify";
 import { WecomBridge } from "./wecom";
 import { WidgetStore } from "./widgets";
@@ -38,6 +38,7 @@ async function main(): Promise<void> {
   // 注册上限（2026-10-01）：默认 50 防公开滥用；OP_MAX_USERS=0/负数 = 不限制（自部署放开用）
   const maxUsersRaw = Number(process.env.OP_MAX_USERS ?? 50);
   const maxUsers = Number.isFinite(maxUsersRaw) && maxUsersRaw > 0 ? Math.floor(maxUsersRaw) : undefined;
+  const publicUrl = process.env.OP_PUBLIC_URL?.trim();
   await mkdir(dataRoot, { recursive: true });
 
   const db = openDb(dbFile);
@@ -211,7 +212,8 @@ async function main(): Promise<void> {
         : "（任务已执行，无文本输出）";
     await notifications.push(uidRun, { kind: "task_message", taskId: task.id, text }); // 站内存全文（2026-11-04 截断修复，原裁 500）
     if (task.notifyChannel === "wechat") {
-      const outcome = await wecom.pushToWechat(uidRun, `【${task.title}】${text}`);
+      const deepLink = taskDeepLink(publicUrl, task);
+      const outcome = await wecom.pushToWechat(uidRun, `【${task.title}】${text}${deepLink}`);
       if (!outcome.delivered && outcome.reason !== "unbound" && outcome.reason !== "disabled") {
         const now = Date.now();
         const dedupKey = `${uidRun}:${outcome.reason}`;

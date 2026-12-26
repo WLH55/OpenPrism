@@ -4,13 +4,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isAbsolute, relative, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import type { DatabaseSync } from "node:sqlite";
 import type { LlmAdapter, PlatformEnv } from "../harness/index";
 import { createOpenAICompatAdapter } from "../harness/index";
 import { appendUser, hashPassword, SessionStore, verifyPassword } from "./auth";
-import { builtinTaskTemplates } from "./tasks";
+import { automationRecipes, builtinTaskTemplates } from "./tasks";
 import {
   activeModelId,
   addModelProvider,
@@ -25,7 +25,12 @@ import {
   type ModelConfig,
 } from "./secretbox";
 import type { Ledger } from "./ledger";
-import { categoryView, listCategories, progressView, todayView } from "./fold";
+import { allCategoriesView, categoryView, listCategories, progressView, todayView } from "./fold";
+import { buildAnalytics, buildCockpitExtras, ANALYTICS_RANGES, type AnalyticsRange } from "./analytics";
+import { dayCapsule, isValidCalendarDate, listArtifacts, listJournalIndex, periodEdition } from "./journal";
+import { ExperimentStore } from "./experiments";
+import { globalSearch } from "./search";
+import { hydrateWidgets } from "./widgets";
 import { mergePlanUpdate, normalizeWeekdays, parseAt, PLAN_DETAILS_MAX_CHARS } from "./plans";
 import type { PlanRecord } from "./ledger";
 import { buildExportJson, buildExportMarkdown, type ExportConversation } from "./export";
@@ -228,35 +233,46 @@ function cacheControlFor(pathName: string, file: string): string {
   return "public, max-age=604800";
 }
 
+const STATIC_ASSET_EXT_RE =
+  /\.(?:js|mjs|cjs|css|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|json|webmanifest|txt|xml|pdf|zip)$/i;
+
 async function serveStatic(deps: ServerDeps, req: IncomingMessage, res: ServerResponse, pathName: string): Promise<boolean> {
   if (!deps.staticDir) return false;
-  const rel = pathName === "/" ? "index.html" : pathName.slice(1);
-  const file = resolve(deps.staticDir, rel);
-  if (!file.startsWith(resolve(deps.staticDir))) return false; // 防目录穿越
-  try {
-    const info = await stat(file);
-    if (!info.isFile()) return false;
-    const data = await readFile(file);
-    const ext = file.slice(file.lastIndexOf("."));
-    const headers: Record<string, string> = {
-      "Content-Type": CONTENT_TYPES[ext] ?? "application/octet-stream",
-      "Cache-Control": cacheControlFor(pathName, file),
-    };
-    // 文本类资源按 Accept-Encoding 协商 gzip（构建产物 400KB+，手机流量与首屏都受益）
-    const compressible = COMPRESSIBLE_EXTS.has(ext);
-    if (compressible) headers["Vary"] = "Accept-Encoding";
-    if (compressible && /\bgzip\b/.test(String(req.headers["accept-encoding"] ?? ""))) {
-      headers["Content-Encoding"] = "gzip";
-      res.writeHead(200, headers);
-      res.end(gzipSync(data));
-    } else {
-      res.writeHead(200, headers);
-      res.end(data);
+  const root = resolve(deps.staticDir);
+  const sendFile = async (file: string, reqPath: string): Promise<boolean> => {
+    const relFromRoot = relative(root, file);
+    if (relFromRoot.startsWith("..") || isAbsolute(relFromRoot)) return false; // 严防同级前缀目录穿越
+    try {
+      const info = await stat(file);
+      if (!info.isFile()) return false;
+      const data = await readFile(file);
+      const ext = file.slice(file.lastIndexOf("."));
+      const headers: Record<string, string> = {
+        "Content-Type": CONTENT_TYPES[ext] ?? "application/octet-stream",
+        "Cache-Control": cacheControlFor(reqPath, file),
+      };
+      // 文本类资源按 Accept-Encoding 协商 gzip（构建产物 400KB+，手机流量与首屏都受益）
+      const compressible = COMPRESSIBLE_EXTS.has(ext);
+      if (compressible) headers["Vary"] = "Accept-Encoding";
+      if (compressible && /\bgzip\b/.test(String(req.headers["accept-encoding"] ?? ""))) {
+        headers["Content-Encoding"] = "gzip";
+        res.writeHead(200, headers);
+        res.end(gzipSync(data));
+      } else {
+        res.writeHead(200, headers);
+        res.end(data);
+      }
+      return true;
+    } catch {
+      return false;
     }
-    return true;
-  } catch {
-    return false;
-  }
+  };
+  const rel = pathName === "/" ? "index.html" : pathName.slice(1);
+  if (await sendFile(resolve(root, rel), pathName)) return true;
+  // SPA History Fallback（2026-12-26 P0）：拦截 /assets/* 与常见静态扩展名（含带尾斜杠），其余前端路由（含带点号动态段）回退 index.html
+  const trimmed = pathName.replace(/\/+$/, "");
+  if (trimmed === "/assets" || trimmed.startsWith("/assets/") || STATIC_ASSET_EXT_RE.test(trimmed)) return false;
+  return sendFile(resolve(root, "index.html"), "/index.html");
 }
 
 async function defaultModelTester(deps: ServerDeps, uid: string, config: ModelConfig | null): Promise<void> {
@@ -363,8 +379,12 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     }
   }
 
-  // 静态资源（web/dist）：登录页本身无需登录；认证门只管 /api/*
-  if (method === "GET" && !path.startsWith("/api") && (await serveStatic(deps, req, res, path))) return;
+  // 静态资源（web/dist）：登录页本身无需登录；认证门只管 /api 与 /api/*；开启 staticDir 时缺失静态资源直接 404 不误落 401
+  const isApi = path === "/api" || path.startsWith("/api/");
+  if (method === "GET" && !isApi) {
+    if (await serveStatic(deps, req, res, path)) return;
+    if (deps.staticDir) return sendError(res, 404, "not found");
+  }
 
   // ── 认证（无需登录） ───────────────────────────────────
   if (method === "POST" && path === "/api/auth/register") {
@@ -1413,6 +1433,9 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     } catch (error) {
       return sendError(res, 400, String((error as Error).message));
     }
+    if (scope === "deadline" && weekdays !== undefined && weekdays.length > 0) {
+      return sendError(res, 400, "deadline 计划不支持 weekdays 星期约束");
+    }
     const ledger = await deps.ledgerFor(uid);
     const record = await ledger.append({
       kind: "plan",
@@ -1474,6 +1497,9 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
   // 内置三件套模板投影（评审 2026-09-29 #13 单源）：提醒页模板按钮从这取文案；置于 taskMatch 前，避免被当作任务 id
   if (method === "GET" && path === "/api/tasks/templates") {
     return sendJson(res, 200, builtinTaskTemplates());
+  }
+  if (method === "GET" && path === "/api/tasks/recipes") {
+    return sendJson(res, 200, automationRecipes());
   }
   const taskMatch = /^\/api\/tasks\/([^/]+)(\/[^/]*)?$/.exec(path);
   if (taskMatch) {
@@ -1539,6 +1565,12 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
       .run(uid, JSON.stringify(list), deps.env.now());
   };
 
+  const resolvePanelsTz = (): number => {
+    const raw = url.searchParams.get("tz")?.trim();
+    if (raw !== undefined && raw !== "") return validateTzOffsetMinutes(Number(raw));
+    return readUserTz(deps.db, uid) ?? -new Date().getTimezoneOffset();
+  };
+
   if (path === "/api/panels" && method === "GET") {
     const ledger = await deps.ledgerFor(uid);
     return sendJson(res, 200, {
@@ -1546,9 +1578,27 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
       archived: await readArchived(),
     });
   }
-  if (path === "/api/panels/progress" && method === "GET") {
+  if (path === "/api/panels/overview" && method === "GET") {
+    let tz: number;
+    try {
+      tz = resolvePanelsTz();
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
+    const periodParam = url.searchParams.get("period") ?? "week";
+    const period = (["today", "week", "month", "year"] as const).find((p) => p === periodParam) ?? "week";
     const ledger = await deps.ledgerFor(uid);
-    return sendJson(res, 200, progressView(ledger.readAll(), deps.env.now(), -new Date().getTimezoneOffset()));
+    return sendJson(res, 200, allCategoriesView(ledger.readAll(), await readArchived(), { period, now: deps.env.now(), tzOffsetMinutes: tz }));
+  }
+  if (path === "/api/panels/progress" && method === "GET") {
+    let tz: number;
+    try {
+      tz = resolvePanelsTz();
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
+    const ledger = await deps.ledgerFor(uid);
+    return sendJson(res, 200, progressView(ledger.readAll(), deps.env.now(), tz, await readArchived()));
   }
   if (path === "/api/panels/merge" && method === "POST") {
     const body = (await readBody(req)) as { from?: string; to?: string };
@@ -1585,20 +1635,217 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
   }
   const panelCategory = /^\/api\/panels\/category\/([^/]+)$/.exec(path);
   if (panelCategory && method === "GET") {
+    let tz: number;
+    try {
+      tz = resolvePanelsTz();
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
     const name = decodeURIComponent(panelCategory[1]!);
     const periodParam = url.searchParams.get("period") ?? "week";
     const period = (["today", "week", "month", "year"] as const).find((p) => p === periodParam) ?? "week";
     const ledger = await deps.ledgerFor(uid);
-    return sendJson(res, 200, categoryView(ledger.readAll(), { category: name, period, now: deps.env.now(), tzOffsetMinutes: -new Date().getTimezoneOffset() }));
+    return sendJson(res, 200, categoryView(ledger.readAll(), { category: name, period, now: deps.env.now(), tzOffsetMinutes: tz }));
   }
 
-  // ── 今天页自定义卡片（2026-10-12 工作台化一期）：Agent/用户共用 CRUD，uid 严格隔离 ──
+  // ── 驾驶舱扩展与个人洞察（2026-12-26 P1：0 token 确定性折叠） ──
+  if (path === "/api/cockpit" && method === "GET") {
+    let tz: number;
+    try {
+      tz = resolvePanelsTz();
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
+    const ledger = await deps.ledgerFor(uid);
+    const extras = await buildCockpitExtras(
+      { db: deps.db, memory: deps.memory, tasks: deps.tasks, notifications: deps.notifications },
+      uid,
+      ledger.readAll(),
+      deps.env.now(),
+      tz,
+    );
+    return sendJson(res, 200, extras);
+  }
+  if (path === "/api/analytics" && method === "GET") {
+    let tz: number;
+    try {
+      tz = resolvePanelsTz();
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
+    const rangeParam = url.searchParams.get("range") ?? "30d";
+    const range: AnalyticsRange = (ANALYTICS_RANGES as readonly string[]).includes(rangeParam)
+      ? (rangeParam as AnalyticsRange)
+      : "30d";
+    const ledger = await deps.ledgerFor(uid);
+    return sendJson(res, 200, buildAnalytics(ledger.readAll(), await readArchived(), { range, now: deps.env.now(), tzOffsetMinutes: tz }));
+  }
+
+  // ── 生活志（2026-12-26 P2：0-token 日胶囊 / 周刊月刊 / 产物架，严格 uid 隔离） ──
+  if (path === "/api/journal/index" && method === "GET") {
+    let tz: number;
+    try {
+      tz = resolvePanelsTz();
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
+    const ledger = await deps.ledgerFor(uid);
+    return sendJson(res, 200, listJournalIndex(deps.db, uid, ledger.readAll(), deps.env.now(), tz));
+  }
+  if (path === "/api/journal/day" && method === "GET") {
+    let tz: number;
+    try {
+      tz = resolvePanelsTz();
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
+    const dateParam = (url.searchParams.get("date") ?? "").trim();
+    if (!isValidCalendarDate(dateParam)) return sendError(res, 400, "date 需为合法的 YYYY-MM-DD");
+    const ledger = await deps.ledgerFor(uid);
+    return sendJson(res, 200, await dayCapsule(deps.db, deps.memory, deps.notifications, uid, ledger.readAll(), dateParam, tz));
+  }
+  if (path === "/api/journal/edition" && method === "GET") {
+    let tz: number;
+    try {
+      tz = resolvePanelsTz();
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
+    const kind = url.searchParams.get("kind");
+    const key = (url.searchParams.get("key") ?? "").trim();
+    if (kind !== "week" && kind !== "month") return sendError(res, 400, "kind 需为 week 或 month");
+    const ledger = await deps.ledgerFor(uid);
+    const edition = await periodEdition(deps.db, deps.memory, deps.notifications, uid, ledger.readAll(), { kind, key, tz });
+    if (!edition) return sendError(res, 400, "key 格式非法（week: YYYY-Www, month: YYYY-MM）");
+    return sendJson(res, 200, edition);
+  }
+  if (path === "/api/artifacts" && method === "GET") {
+    const ledger = await deps.ledgerFor(uid);
+    return sendJson(res, 200, listArtifacts(deps.db, uid, ledger.readAll()));
+  }
+
+  // ── 7 天个人实验与跨四域全局搜索（2026-12-26 P3，严格 uid 隔离） ──
+  const experiments = new ExperimentStore(deps.db, { now: deps.env.now, randomUUID });
+  if (path === "/api/experiments" && method === "GET") {
+    let tz: number;
+    try {
+      tz = resolvePanelsTz();
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
+    const ledger = await deps.ledgerFor(uid);
+    return sendJson(res, 200, experiments.list(uid, ledger.readAll(), deps.env.now(), tz));
+  }
+  if (path === "/api/experiments" && method === "POST") {
+    let tz: number;
+    let rawBody: unknown;
+    try {
+      tz = resolvePanelsTz();
+      rawBody = await readBody(req);
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
+    if (typeof rawBody !== "object" || rawBody === null || Array.isArray(rawBody)) {
+      return sendError(res, 400, "请求体必须是 JSON 对象");
+    }
+    const body = rawBody as {
+      title?: string;
+      hypothesis?: string;
+      metricType?: string;
+      metricRef?: string;
+      durationDays?: number;
+      startDate?: string;
+    };
+    const ledger = await deps.ledgerFor(uid);
+    try {
+      const created = experiments.create(
+        uid,
+        ledger.readAll(),
+        {
+          title: String(body.title ?? ""),
+          ...(body.hypothesis !== undefined ? { hypothesis: String(body.hypothesis) } : {}),
+          metricType: String(body.metricType ?? ""),
+          ...(body.metricRef !== undefined ? { metricRef: String(body.metricRef) } : {}),
+          ...(body.durationDays !== undefined ? { durationDays: Number(body.durationDays) } : {}),
+          ...(body.startDate !== undefined ? { startDate: String(body.startDate) } : {}),
+        },
+        tz,
+      );
+      return sendJson(res, 200, created);
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
+  }
+  const expConcludeMatch = /^\/api\/experiments\/([^/]+)\/conclude$/.exec(path);
+  if (expConcludeMatch && method === "POST") {
+    let id: string;
+    let rawBody: unknown;
+    try {
+      id = decodeURIComponent(expConcludeMatch[1]!);
+      rawBody = await readBody(req);
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
+    if (typeof rawBody !== "object" || rawBody === null || Array.isArray(rawBody)) {
+      return sendError(res, 400, "请求体必须是 JSON 对象");
+    }
+    const body = rawBody as { status?: string; conclusion?: string };
+    try {
+      experiments.conclude(uid, id, {
+        status: body.status === "abandoned" ? "abandoned" : "concluded",
+        ...(body.conclusion !== undefined ? { conclusion: String(body.conclusion) } : {}),
+      });
+      return sendJson(res, 200, { ok: true });
+    } catch (error) {
+      return sendError(res, 404, String((error as Error).message));
+    }
+  }
+  const expMatch = /^\/api\/experiments\/([^/]+)$/.exec(path);
+  if (expMatch && method === "DELETE") {
+    let id: string;
+    try {
+      id = decodeURIComponent(expMatch[1]!);
+    } catch {
+      return sendError(res, 400, "实验 id 编码非法");
+    }
+    try {
+      experiments.remove(uid, id);
+      return sendJson(res, 200, { ok: true });
+    } catch (error) {
+      return sendError(res, 404, String((error as Error).message));
+    }
+  }
+  if (path === "/api/search" && method === "GET") {
+    let tz: number;
+    try {
+      tz = resolvePanelsTz();
+    } catch (error) {
+      return sendError(res, 400, String((error as Error).message));
+    }
+    const q = url.searchParams.get("q") ?? "";
+    const ledger = await deps.ledgerFor(uid);
+    return sendJson(res, 200, globalSearch(deps.db, deps.memory, uid, ledger.readAll(), q, tz));
+  }
+
+  // ── 今天页自定义卡片（2026-10-12 工作台化一期；2026-12-26 P2 6 类活卡片 + 0-token 水合） ──
   if (deps.widgets) {
     if (path === "/api/widgets" && method === "GET") {
-      return sendJson(res, 200, deps.widgets.list(uid));
+      let tz: number;
+      try {
+        tz = resolvePanelsTz();
+      } catch (error) {
+        return sendError(res, 400, String((error as Error).message));
+      }
+      const list = deps.widgets.list(uid);
+      const ledger = await deps.ledgerFor(uid);
+      return sendJson(res, 200, hydrateWidgets(list, ledger.readAll(), deps.env.now(), tz));
     }
     if (path === "/api/widgets" && method === "POST") {
-      const body = (await readBody(req)) as { kind?: string; title?: string; payload?: unknown };
+      const rawBody = await readBody(req);
+      if (typeof rawBody !== "object" || rawBody === null || Array.isArray(rawBody)) {
+        return sendError(res, 400, "请求体必须是 JSON 对象");
+      }
+      const body = rawBody as { kind?: string; title?: string; payload?: unknown };
       try {
         return sendJson(res, 200, deps.widgets.create(uid, { kind: String(body.kind ?? ""), title: String(body.title ?? ""), payload: body.payload }));
       } catch (error) {
@@ -1607,7 +1854,11 @@ async function handle(deps: ServerDeps, req: IncomingMessage, res: ServerRespons
     }
     const widgetMatch = /^\/api\/widgets\/([^/]+)$/.exec(path);
     if (widgetMatch && method === "PUT") {
-      const body = (await readBody(req)) as { title?: string; payload?: unknown };
+      const rawBody = await readBody(req);
+      if (typeof rawBody !== "object" || rawBody === null || Array.isArray(rawBody)) {
+        return sendError(res, 400, "请求体必须是 JSON 对象");
+      }
+      const body = rawBody as { title?: string; payload?: unknown };
       try {
         return sendJson(res, 200, deps.widgets.update(uid, decodeURIComponent(widgetMatch[1]!), body));
       } catch (error) {

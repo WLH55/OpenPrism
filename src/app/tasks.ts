@@ -485,6 +485,64 @@ const BUILTIN_TASK_DEFS: ReadonlyArray<{
   },
 ];
 
+/** 企微定时任务推送的 Web 深度直达链接（2026-12-26 P0）：严格按 URL origin 校验（仅 http/https 根站、无凭据/查询/子路径） */
+export function taskDeepLink(publicUrl: string | undefined, task: Pick<TaskDef, "builtin">): string {
+  const raw = (publicUrl ?? "").trim();
+  if (raw === "") return "";
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return "";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "") return "";
+  if (parsed.pathname !== "/" && parsed.pathname !== "") return "";
+  const origin = parsed.origin;
+  if (task.builtin === "weekly-review") return `\n\n<a href="${origin}/journal?tab=edition&from=wecom">📈 查看本周成长报告 →</a>`;
+  if (task.builtin === "daily-report") return `\n\n<a href="${origin}/journal?from=wecom">🌙 打开今日视图 & 补卡 →</a>`;
+  if (task.builtin === "daily-brief") return `\n\n<a href="${origin}/today?from=wecom">📊 打开今日驾驶舱 →</a>`;
+  return `\n\n<a href="${origin}/today?from=wecom">📱 打开 OpenPrism →</a>`;
+}
+
+/** 可选自动化配方（2026-12-26 P2）：与 BUILTIN_TASK_DEFS 隔离，不会自动播种；提醒页一键添加 */
+export function automationRecipes(): Array<{
+  id: string;
+  title: string;
+  description: string;
+  instruction: string;
+  trigger: TaskTrigger;
+  label: string;
+}> {
+  const recipes: Array<{ id: string; title: string; description: string; instruction: string; trigger: TaskTrigger }> = [
+    {
+      id: "interest-radar-feed",
+      title: "每日兴趣简报卡",
+      description: "结合长期兴趣与可用技能/检索，自动刷新「今天」页的 feed 卡片",
+      instruction:
+        "先调用 list_widgets 查看是否已有标题含「兴趣简报」或 kind=feed 的卡片。根据我的长期兴趣与关注主题，整理 3–5 条精炼动态或值得思考的问题（每条包含简短标题、摘要、标签，若有真实可靠来源则附 http/https 链接）。用 update_widget 或 create_widget 更新该 feed 卡片（保留 updatedTs 为当前时间戳），再简短汇报本次更新。",
+      trigger: { kind: "daily", time: "09:00" },
+    },
+    {
+      id: "friday-budget-check",
+      title: "周五消费对账",
+      description: "每周五下午汇总本周各单位支出与上周同进度对照",
+      instruction:
+        "调用 query_ledger 查询本周与上周流水，严格按单位分组汇总（不要把不同单位相加）。找出变化最大的 2 个分类、本周异常大额笔数，以及下周一条具体的节制建议。语气客观友好，提醒我去「洞察 → 指标」看累计进度曲线。",
+      trigger: { kind: "weekly", days: [5], time: "17:30" },
+    },
+    {
+      id: "weekend-habit-tune",
+      title: "周末习惯调优",
+      description: "每周日回顾本周习惯达标率，给出减负或固化建议",
+      instruction:
+        "调用 query_ledger 查看本周计划与习惯打卡记录。指出本周完成最好的一项和卡住的一项，分析可能原因（目标过高、星期安排不合理或缺乏触发点），并给出一项下周可验证的 7 天小实验建议（如调整频次或固定时段）。",
+      trigger: { kind: "weekly", days: [7], time: "19:30" },
+    },
+  ];
+  return recipes.map((r) => ({ ...r, label: describeTrigger(r.trigger, 480) }));
+}
+
 /** 内置三件套的模板投影（GET /api/tasks/templates，评审 2026-09-29 #13）：提醒页模板按钮的唯一文案来源，
  *  与 BUILTIN_TASK_DEFS 单源——改指令只改一处，模板按钮不再手抄漂移 */
 export function builtinTaskTemplates(): Array<{

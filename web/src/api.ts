@@ -81,6 +81,7 @@ export interface TodayView {
   plans: TodayPlanView[];
   totalByCategory: { category: string; total: number; count: number }[];
   streakDays: number;
+  checkinStreakDays?: number;
   /** 今日必做（确定性折叠：逾期 > 今日截止 > 覆盖今天的未完成；目标层级 2026-09-30 下线后无补位终端） */
   top3: TopItemLoose[];
 }
@@ -252,7 +253,16 @@ export const api = {
       body: JSON.stringify({ planId, done, ...(date !== undefined ? { date } : {}) }),
     }),
 
-  // ── 计划（2026-09-30 目标层级下线）：UI 建计划入口随 Plans 页移除，创建走对话（agent 工具，同一账本） ──
+  // ── 计划（双入口：对话工具 + Today 页直建/编辑，共用同一账本校验） ──
+  createPlan: (input: {
+    title: string;
+    scope: "day" | "week" | "month" | "year" | "ndays" | "deadline";
+    due?: string;
+    ndays?: number;
+    timesPerPeriod?: number;
+    details?: string;
+    weekdays?: number[];
+  }) => request<{ planId: string; ts: number }>("/api/plans", { method: "POST", body: JSON.stringify(input) }),
   /** UI 修订计划（2026-09-29）：与 update_plan 工具同源（mergePlanUpdate）——追加新版本+void 旧记录，planId 稳定。
    *  details（2026-10-17 执行内容）：不传=保持、空白串=清除、非空=设置 */
   updatePlan: (planId: string, patch: { title?: string; scope?: string; due?: string; ndays?: number; details?: string; weekdays?: number[] }) =>
@@ -450,15 +460,22 @@ export interface ProgressPayloadLoose {
 }
 export interface WidgetLoose {
   id: string;
-  kind: "note" | "progress";
+  kind: "note" | "progress" | "metric" | "habit_grid" | "feed" | "checklist";
   title: string;
-  payload: NotePayloadLoose | ProgressPayloadLoose;
+  payload:
+    | NotePayloadLoose
+    | ProgressPayloadLoose
+    | MetricPayloadLoose
+    | HabitGridPayloadLoose
+    | FeedPayloadLoose
+    | ChecklistPayloadLoose;
+  computed?: MetricComputedLoose | HabitGridComputedLoose;
   sort: number;
   createdTs: number;
 }
 
 export const apiW = {
-  listWidgets: () => request<WidgetLoose[]>("/api/widgets"),
+  listWidgets: () => request<WidgetLoose[]>(`/api/widgets?tz=${-new Date().getTimezoneOffset()}`),
   createWidget: (input: { kind: string; title: string; payload: unknown }) =>
     request<WidgetLoose>("/api/widgets", { method: "POST", body: JSON.stringify(input) }),
   updateWidget: (id: string, patch: { title?: string; payload?: unknown }) =>
@@ -554,6 +571,8 @@ export const api3 = {
   deleteTask: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}`, { method: "DELETE" }),
   /** 内置三件套模板投影（评审 #13 单源）：与服务端 BUILTIN_TASK_DEFS 同源，提醒页模板按钮取此文案 */
   taskTemplates: () => request<{ builtin: string; title: string; instruction: string; trigger: TaskTriggerLoose; label: string }[]>("/api/tasks/templates"),
+  /** 可选自动化配方（2026-12-26 P2）：与内置三件套隔离 */
+  taskRecipes: () => request<{ id: string; title: string; description: string; instruction: string; trigger: TaskTriggerLoose; label: string }[]>("/api/tasks/recipes"),
   runTask: (id: string) => request<{ ok: boolean }>(`/api/tasks/${id}/run`, { method: "POST" }),
   taskRuns: (id: string) => request<TaskRunLoose[]>(`/api/tasks/${id}/runs`),
 
@@ -565,24 +584,83 @@ export const api3 = {
 
 // ── 批次 4：盘面 / 成长 ──────────────────────────────────
 export interface CategoryStatLoose { category: string; lastTs: number; count: number; }
+export interface CategoryValueStatsLoose {
+  avg: number;
+  min: number;
+  max: number;
+  latest: number;
+  latestTime: number;
+}
 export interface CategoryPeriodLoose {
   period: "today" | "week" | "month" | "year";
   category: string;
   count: number;
   total: number;
-  daily: { date: string; count: number; total: number }[];
+  daily: { date: string; count: number; total: number; avg?: number | null }[];
   flows: TodayFlowView[];
-  /** B4（2026-09-28）：上一同长周期对照（归因句数据源） */
-  lastPeriod: { count: number; total: number };
+  /** 上一同长周期截至同进度对照（消除未完周期假暴跌） */
+  lastPeriod: { count: number; total: number; avg?: number | null };
+  streakDays?: number;
+  unit?: string;
+  mixedUnits?: boolean;
+  metricMode?: "cumulative" | "gauge" | "count";
+  stats?: CategoryValueStatsLoose | null;
+}
+export interface UnitGroupCategoryLoose {
+  category: string;
+  count: number;
+  total: number;
+  avg: number | null;
+  latest: number | null;
+  lastPeriodTotal: number;
+  lastPeriodAvg: number | null;
+  sharePct: number;
+}
+export interface UnitGroupSummaryLoose {
+  unit: string;
+  metricMode: "cumulative" | "gauge";
+  count: number;
+  total: number;
+  avg: number | null;
+  lastPeriodTotal: number;
+  categories: UnitGroupCategoryLoose[];
+}
+export interface PanelsOverviewLoose {
+  period: "today" | "week" | "month" | "year";
+  count: number;
+  activeCategories: number;
+  streakDays: number;
+  daily: { date: string; count: number }[];
+  flows: TodayFlowView[];
+  lastPeriod: { count: number };
+  unitGroups: UnitGroupSummaryLoose[];
+}
+export interface HabitWeekCellLoose {
+  weekStart: string;
+  doneDays: number;
+  target: number | null;
+  met: boolean;
+}
+export interface HabitHistoryRowLoose {
+  planId: string;
+  title: string;
+  scope: "day" | "week" | "month" | "year";
+  timesPerPeriod: number;
+  currentStreak: number;
+  bestStreak: number;
+  streakUnit?: "day" | "week";
+  weeks: HabitWeekCellLoose[];
 }
 export interface ProgressLoose {
   streakDays: number;
+  checkinStreakDays?: number;
   completion: { done: number; total: number; rate: number };
   weekOverWeek: { category: string; thisWeek: number; lastWeek: number; deltaPct: number | null }[];
-  trend14: { date: string; count: number }[];
-  /** B4（2026-09-28）：基准锚点 + 行为模式 */
+  trend14: { date: string; count: number; checkins?: number }[];
   bestStreak: number;
   weeklyDone8w: { weekStart: string; done: number }[];
+  activePriorWeeks?: number;
+  habitHistory?: HabitHistoryRowLoose[];
   hourBuckets: { morning: number; afternoon: number; evening: number; night: number };
   topCategory: { category: string; count: number } | null;
   voidedFlows: number;
@@ -591,9 +669,11 @@ export interface ProgressLoose {
 
 export const api4 = {
   panels: () => request<{ categories: CategoryStatLoose[]; archived: string[] }>("/api/panels"),
+  overview: (period: string) =>
+    request<PanelsOverviewLoose>(`/api/panels/overview?period=${encodeURIComponent(period)}&tz=${-new Date().getTimezoneOffset()}`),
   categoryPanel: (name: string, period: string) =>
-    request<CategoryPeriodLoose>(`/api/panels/category/${encodeURIComponent(name)}?period=${period}`),
-  progress: () => request<ProgressLoose>("/api/panels/progress"),
+    request<CategoryPeriodLoose>(`/api/panels/category/${encodeURIComponent(name)}?period=${encodeURIComponent(period)}&tz=${-new Date().getTimezoneOffset()}`),
+  progress: () => request<ProgressLoose>(`/api/panels/progress?tz=${-new Date().getTimezoneOffset()}`),
   mergeCategory: (from: string, to: string) =>
     request<{ moved: number }>("/api/panels/merge", { method: "POST", body: JSON.stringify({ from, to }) }),
   archiveCategory: (name: string) => request<{ archived: string[] }>("/api/panels/archive", { method: "POST", body: JSON.stringify({ name }) }),
@@ -635,4 +715,293 @@ export const apiIm = {
   bindAgentState: () => request<{ agentId: string | null }>("/api/wecom/agent"),
   bindAgent: (agentId: string | null) =>
     request<{ ok: boolean }>("/api/wecom/agent", { method: "PUT", body: JSON.stringify({ agentId }) }),
+};
+
+// ── P1: 驾驶舱扩展 & 个人洞察 ──────────────────────────────────
+export type AnalyticsRangeLoose = "week" | "month" | "30d" | "90d" | "year";
+
+export interface CockpitBriefLoose {
+  seq: number;
+  ts: number;
+  title: string;
+  text: string;
+  read: boolean;
+}
+export interface CockpitNextTaskLoose {
+  id: string;
+  title: string;
+  dueTs: number;
+}
+export interface CockpitHabitStripLoose {
+  planId: string;
+  title: string;
+  scope: "day" | "week" | "month" | "year";
+  timesPerPeriod: number;
+  currentStreak: number;
+  bestStreak: number;
+  streakUnit: "day" | "week";
+  days: { date: string; done: boolean; count: number; target: number | null; scheduled: boolean }[];
+}
+export interface CockpitExtrasLoose {
+  brief: CockpitBriefLoose | null;
+  nextTask: CockpitNextTaskLoose | null;
+  inbox: {
+    pendingMemories: { id: string; kind: string; content: string; createdTs: number }[];
+    yesterdayMissed: { planId: string; title: string; date: string; scope: string; timesPerPeriod?: number; doneCount?: number }[];
+    candidateTopics: { key: string; topic: string; hits: number; lastSeenTs: number }[];
+  };
+  habitStrips: CockpitHabitStripLoose[];
+  onThisDay: {
+    daysAgo: 7 | 30 | 90 | 365;
+    date: string;
+    label: string;
+    flows: { category: string; note?: string; value?: number; unit?: string }[];
+    checkins: string[];
+    memoryNote?: string;
+  }[];
+}
+
+export interface AnalyticsSignalPointLoose {
+  date: string;
+  value: number;
+  count: number;
+  ma7: number | null;
+  isOutlier: boolean;
+  topNote?: string;
+}
+export interface AnalyticsCategoryLoose {
+  category: string;
+  metricMode: "cumulative" | "gauge" | "count";
+  unit?: string;
+  mixedUnits: boolean;
+  count: number;
+  total: number;
+  avg: number | null;
+  min: number | null;
+  max: number | null;
+  latest: number | null;
+  lastPeriodTotal: number;
+  lastPeriodAvg: number | null;
+  lastPeriodCount: number;
+  deltaPct: number | null;
+  paceCurve: { label: string; current: number | null; previous: number; ideal: number }[] | null;
+  signalSeries: AnalyticsSignalPointLoose[];
+}
+export interface AnalyticsViewLoose {
+  range: AnalyticsRangeLoose;
+  rangeLabel: string;
+  paceLabel: string;
+  overview: {
+    activeDays: number;
+    totalCheckins: number;
+    totalFlows: number;
+    streakDays: number;
+    bestStreak: number;
+    checkinStreakDays: number;
+    paceCheckinsDeltaPct: number | null;
+    paceFlowsDeltaPct: number | null;
+    calendar90d: { date: string; flows: number; checkins: number; total: number }[];
+    insights: string[];
+  };
+  execution: {
+    completion: { done: number; total: number; rate: number };
+    planStats: {
+      planId: string;
+      title: string;
+      scope: string;
+      timesPerPeriod?: number;
+      doneDays: number;
+      targetDays: number | null;
+      rate: number | null;
+      currentStreak: number;
+      bestStreak: number;
+      streakUnit: "day" | "week";
+    }[];
+    habitMatrix: HabitHistoryRowLoose[];
+    weeklyCheckins12w: { weekStart: string; done: number; flows: number }[];
+    weekdayRhythm: { weekday: number; label: string; flows: number; checkins: number; total: number }[];
+  };
+  metrics: {
+    unitPanels: UnitGroupSummaryLoose[];
+    categories: AnalyticsCategoryLoose[];
+  };
+  rhythm: {
+    punchcard: { weekday: number; slot: number; count: number; flows: number; checkins: number }[];
+    hourBuckets: { morning: number; afternoon: number; evening: number; night: number };
+    keystoneLifts: {
+      planId: string;
+      title: string;
+      withDays: number;
+      withoutDays: number;
+      withAvgOthers: number;
+      withoutAvgOthers: number;
+      liftAbs: number;
+      liftPct: number | null;
+    }[];
+    loadCurve: { bucket: "1–2" | "3–4" | "5–6" | "7+"; days: number; avgCheckins: number; nextDayActiveRate: number }[];
+  };
+}
+
+export const apiCockpit = {
+  get: () => request<CockpitExtrasLoose>(`/api/cockpit?tz=${-new Date().getTimezoneOffset()}`),
+};
+
+export const apiAnalytics = {
+  get: (range: AnalyticsRangeLoose) =>
+    request<AnalyticsViewLoose>(`/api/analytics?range=${encodeURIComponent(range)}&tz=${-new Date().getTimezoneOffset()}`),
+};
+
+// ── P2: 活卡片扩展 & 生活志 ──────────────────────────────────
+export interface MetricPayloadLoose {
+  category: string;
+  period: "today" | "week" | "month" | "year";
+  mode?: "sum" | "avg" | "latest" | "count";
+  target?: number;
+  unit?: string;
+}
+export interface HabitGridPayloadLoose {
+  planIds?: string[];
+  days?: number;
+}
+export interface FeedItemLoose {
+  title: string;
+  summary?: string;
+  url?: string;
+  tag?: string;
+  ts?: number;
+}
+export interface FeedPayloadLoose {
+  items: FeedItemLoose[];
+  updatedTs?: number;
+}
+export interface ChecklistItemLoose {
+  id: string;
+  text: string;
+  done: boolean;
+}
+export interface ChecklistPayloadLoose {
+  items: ChecklistItemLoose[];
+}
+export interface MetricComputedLoose {
+  kind: "metric";
+  current: number | null;
+  previous: number | null;
+  count: number;
+  mode: "sum" | "avg" | "latest" | "count";
+  unit?: string;
+  target?: number;
+  paceForecast: number | null;
+  sparkline: { date: string; value: number }[];
+}
+export interface HabitGridComputedLoose {
+  kind: "habit_grid";
+  days: number;
+  rows: {
+    planId: string;
+    title: string;
+    scope: string;
+    timesPerPeriod: number;
+    currentStreak: number;
+    streakUnit: "day" | "week";
+    doneToday: boolean;
+    days: { date: string; done: boolean; count: number; scheduled: boolean }[];
+  }[];
+}
+export interface JournalIndexLoose {
+  activeDates: { date: string; flows: number; checkins: number; messages: number; photos: number }[];
+  weeks: string[];
+  months: string[];
+}
+export interface DayCapsuleLoose {
+  date: string;
+  flows: { seq: number; time: number; category: string; note?: string; value?: number; unit?: string }[];
+  checkins: { seq: number; planId: string; title: string; at: number }[];
+  highlights: { cid: string; convTitle: string; role: string; ts: number; snippet: string }[];
+  photos: { cid: string; ref: string; mediaType: string; url: string; ts: number }[];
+  memories: { id: string; kind: string; content: string; validFrom: number }[];
+  notifications: { seq: number; ts: number; kind: string; text: string }[];
+}
+export interface PeriodEditionLoose {
+  kind: "week" | "month";
+  key: string;
+  periodLabel: string;
+  startDate: string;
+  endDate: string;
+  summary: { activeDays: number; totalDays: number; flows: number; checkins: number; memoriesAdded: number; photos: number };
+  topCategories: { category: string; count: number; total: number | null; unit?: string }[];
+  habitSummary: { planId: string; title: string; doneDays: number; scope: string }[];
+  notableMoments: { date: string; kind: "milestone" | "brief" | "memory"; text: string }[];
+  newMemories: { id: string; kind: string; content: string; validFrom: number }[];
+  photoRefs: { cid: string; ref: string; mediaType: string; url: string; ts: number }[];
+}
+export interface ArtifactsViewLoose {
+  artifacts: { skillId: string; ref: string; name: string; mediaType: string; size: number; cid: string; ts: number }[];
+  planGuides: { planId: string; title: string; scope: string; details: string; ts: number }[];
+}
+
+export const apiJournal = {
+  index: () => request<JournalIndexLoose>(`/api/journal/index?tz=${-new Date().getTimezoneOffset()}`),
+  day: (date: string) =>
+    request<DayCapsuleLoose>(`/api/journal/day?date=${encodeURIComponent(date)}&tz=${-new Date().getTimezoneOffset()}`),
+  edition: (kind: "week" | "month", key: string) =>
+    request<PeriodEditionLoose>(
+      `/api/journal/edition?kind=${encodeURIComponent(kind)}&key=${encodeURIComponent(key)}&tz=${-new Date().getTimezoneOffset()}`,
+    ),
+  artifacts: () => request<ArtifactsViewLoose>("/api/artifacts"),
+};
+
+// ── P3: 7 天实验 & 跨四域全局搜索 ──────────────────────────────────
+export interface MetricSnapshotLoose {
+  days: number;
+  activeDays: number;
+  value: number;
+  count: number;
+  unit?: string;
+}
+export interface ExperimentViewLoose {
+  id: string;
+  title: string;
+  hypothesis: string;
+  metricType: "checkins" | "habit" | "category";
+  metricRef: string;
+  startDate: string;
+  endDate: string;
+  baseline: MetricSnapshotLoose;
+  current: MetricSnapshotLoose;
+  status: "active" | "concluded" | "abandoned";
+  conclusion?: string;
+  createdTs: number;
+  concludedTs?: number;
+  elapsedDays: number;
+  totalDays: number;
+  deltaAbs: number;
+  deltaPct: number | null;
+}
+export interface GlobalSearchResultLoose {
+  query: string;
+  memories: { id: string; kind: string; content: string; date: string; route: string }[];
+  ledger: { seq: number; kind: "event" | "plan"; title: string; snippet: string; date: string; route: string }[];
+  conversations: { cid: string; title: string; snippet: string; date: string; route: string }[];
+  notifications: { seq: number; snippet: string; date: string; route: string }[];
+}
+
+export const apiExperiments = {
+  list: () => request<ExperimentViewLoose[]>(`/api/experiments?tz=${-new Date().getTimezoneOffset()}`),
+  create: (input: { title: string; hypothesis?: string; metricType: string; metricRef?: string; durationDays?: number }) =>
+    request<ExperimentViewLoose>(`/api/experiments?tz=${-new Date().getTimezoneOffset()}`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  conclude: (id: string, input: { status: "concluded" | "abandoned"; conclusion?: string }) =>
+    request<{ ok: boolean }>(`/api/experiments/${encodeURIComponent(id)}/conclude`, {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  remove: (id: string) =>
+    request<{ ok: boolean }>(`/api/experiments/${encodeURIComponent(id)}`, { method: "DELETE" }),
+};
+
+export const apiSearch = {
+  query: (q: string) =>
+    request<GlobalSearchResultLoose>(`/api/search?q=${encodeURIComponent(q)}&tz=${-new Date().getTimezoneOffset()}`),
 };

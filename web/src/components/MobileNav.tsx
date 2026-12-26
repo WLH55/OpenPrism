@@ -1,8 +1,8 @@
 import type { ReactNode } from "react";
 import type { View } from "../App";
-import { ChatIcon, CloseIcon, MenuIcon, ProgressIcon, TodayIcon } from "../icons";
+import { CategoryIcon, ChatIcon, CloseIcon, MenuIcon, ProgressIcon, TodayIcon } from "../icons";
 
-// 窄屏导航（2026-09-23 手机浏览器适配；2026-09-30 目标层级下线后为四项）：底部标签栏（对话 / 今天 / 成长 / 更多）
+// 窄屏导航（2026-12-26 P3 收敛为五项）：底部标签栏（今日 / 生活志 / 洞察 / 对话 / 更多）
 // + 左滑抽屉容器。「更多」打开抽屉（最近对话、盘面、伙伴、提醒与设置都在里面）；桌面端（md+）整块不渲染。
 
 type IconType = (p: { className?: string }) => JSX.Element;
@@ -39,9 +39,10 @@ export function BottomTabs({
   );
   return (
     <nav className="flex border-t border-line bg-surface2 pb-[env(safe-area-inset-bottom)] md:hidden" aria-label="主导航">
+      {item("today", "今日", TodayIcon, view === "today", () => onPick("today"))}
+      {item("journal", "生活志", CategoryIcon, view === "journal", () => onPick("journal"))}
+      {item("insights", "洞察", ProgressIcon, view === "insights" || view === "progress" || view === "category", () => onPick("insights"))}
       {item("chat", "对话", ChatIcon, view === "chat", () => onPick("chat"))}
-      {item("today", "今天", TodayIcon, view === "today", () => onPick("today"))}
-      {item("progress", "成长", ProgressIcon, view === "progress", () => onPick("progress"))}
       {item("more", "更多", MenuIcon, moreActive, onMore, unread)}
     </nav>
   );

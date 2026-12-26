@@ -329,12 +329,12 @@ CREATE TABLE IF NOT EXISTS archives (
   updated_ts INTEGER
 );
 
--- 今天页自定义卡片（2026-10-12，工作台化一期）：Agent/用户创建的配置驱动小卡；
--- kind 枚举（note|progress）服务端校验，payload_json 按 kind 校验后落库，渲染在前端按 kind 分发。
+-- 今天页自定义卡片（2026-10-12 工作台化一期；2026-12-26 P2 扩展为 6 类活卡片）：
+-- Agent/用户创建的配置驱动小卡，payload_json 按 kind 严格校验后落库，渲染在前端按 kind 分发。
 CREATE TABLE IF NOT EXISTS widgets (
   id          TEXT PRIMARY KEY,
   uid         TEXT NOT NULL,
-  kind        TEXT NOT NULL CHECK (kind IN ('note','progress')),
+  kind        TEXT NOT NULL CHECK (kind IN ('note','progress','metric','habit_grid','feed','checklist')),
   title       TEXT NOT NULL,
   payload_json TEXT NOT NULL,
   sort        INTEGER NOT NULL DEFAULT 0,
@@ -346,6 +346,24 @@ CREATE TABLE IF NOT EXISTS meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+
+-- 7 天个人实验（2026-12-26 P3）：冻结开始前 7 天基线，实时对比实验期变化
+CREATE TABLE IF NOT EXISTS experiments (
+  id            TEXT PRIMARY KEY,
+  uid           TEXT NOT NULL,
+  title         TEXT NOT NULL,
+  hypothesis    TEXT NOT NULL DEFAULT '',
+  metric_type   TEXT NOT NULL CHECK (metric_type IN ('checkins','habit','category')),
+  metric_ref    TEXT NOT NULL DEFAULT '',
+  start_date    TEXT NOT NULL,
+  end_date      TEXT NOT NULL,
+  baseline_json TEXT NOT NULL,
+  status        TEXT NOT NULL CHECK (status IN ('active','concluded','abandoned')),
+  conclusion    TEXT,
+  created_ts    INTEGER NOT NULL,
+  concluded_ts  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_experiments_uid ON experiments(uid, status, created_ts);
 
 -- 图片内容寻址存储（2026-10-17 媒体膨胀治理）：base64 不再内联进 conversation_events.event_json，
 -- 事件里 image 块只留 blobRef（sha256 hex）。ref 即拉图能力凭证（不可枚举），同图天然去重；
@@ -521,6 +539,40 @@ export function ensureGoalKind(db: DatabaseSync): void {
   }
 }
 
+/**
+ * 存量库 widgets 的 kind CHECK 扩展到 6 类（2026-12-26 P2）：
+ * 检测建表 SQL 里不含 'checklist' 即事务重建表；幂等，新库直接跳过。
+ */
+export function ensureWidgetKinds(db: DatabaseSync): void {
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'widgets'").get() as
+    | { sql: string }
+    | undefined;
+  if (!row || row.sql.includes("'checklist'")) return;
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(`
+    CREATE TABLE widgets_rebuild (
+      id           TEXT PRIMARY KEY,
+      uid          TEXT NOT NULL,
+      kind         TEXT NOT NULL CHECK (kind IN ('note','progress','metric','habit_grid','feed','checklist')),
+      title        TEXT NOT NULL,
+      payload_json TEXT NOT NULL,
+      sort         INTEGER NOT NULL DEFAULT 0,
+      created_ts   INTEGER NOT NULL
+    );
+    INSERT INTO widgets_rebuild (id, uid, kind, title, payload_json, sort, created_ts)
+      SELECT id, uid, kind, title, payload_json, sort, created_ts FROM widgets;
+    DROP TABLE widgets;
+    ALTER TABLE widgets_rebuild RENAME TO widgets;
+    CREATE INDEX IF NOT EXISTS idx_widgets_uid ON widgets(uid, sort);
+  `);
+    db.exec("COMMIT");
+  } catch (error) {
+    db.exec("ROLLBACK");
+    throw error;
+  }
+}
+
 /** 打开（或创建）数据库：DDL 幂等；":memory:" 供测试 */
 export function openDb(dbPath: string): DatabaseSync {
   if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
@@ -566,6 +618,7 @@ export function openDb(dbPath: string): DatabaseSync {
   ensureColumn(db, "memory_items", "slot_key", "TEXT");
   ensureColumn(db, "memory_items", "state_status", "TEXT");
   ensureGoalKind(db); // 存量库 kind CHECK 补 goal + goal 列（重建表，幂等，2026-09-28 B1）
+  ensureWidgetKinds(db); // 存量库 widgets CHECK 扩 6 类活卡片（重建表，幂等，2026-12-26 P2）
   // 习惯化 + 任务编辑新列（2026-09-30）：必须在 ensureGoalKind 之后——重建会 DROP 原表，先加的列会被带走
   ensureColumn(db, "ledger_entries", "times_per_period", "INTEGER");
   ensureColumn(db, "tasks", "customized", "INTEGER NOT NULL DEFAULT 0");

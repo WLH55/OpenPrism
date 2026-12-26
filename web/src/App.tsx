@@ -12,10 +12,11 @@ import { Agents, AgentEdit } from "./pages/Agents";
 import { Skills } from "./pages/Skills";
 import { Memory } from "./pages/Memory";
 import { Tasks } from "./pages/Tasks";
-import { Panels } from "./pages/Panels";
-import { Progress } from "./pages/Progress";
+import { Insights, type InsightsTab } from "./pages/Insights";
+import { Journal, type JournalTab } from "./pages/Journal";
 import { IM } from "./pages/IM";
 import { BottomTabs, Drawer } from "./components/MobileNav";
+import { GlobalSearch } from "./components/GlobalSearch";
 import { RepoLinkBar } from "./components/RepoLink";
 import {
   AgentsIcon, CategoryIcon, ChatIcon, ChevronDownIcon, ImIcon, LogoutIcon, MemoryIcon,
@@ -23,8 +24,66 @@ import {
 } from "./icons";
 
 export type View =
-  | "chat" | "today" | "category" | "progress"
+  | "chat" | "today" | "journal" | "insights" | "category" | "progress"
   | "agents" | "agent-edit" | "task" | "skills" | "memory" | "model" | "im" | "profile";
+
+interface RouteState {
+  view: View;
+  convId?: string;
+  agentId?: string;
+}
+
+/** 轻量路径路由（2026-12-26 P0）：零第三方依赖，默认落 /today，支持刷新保页与企微深度直达链接 */
+function parseRoute(pathname: string): RouteState {
+  const clean = pathname.replace(/\/+$/, "") || "/";
+  if (clean === "/" || clean === "/today") return { view: "today" };
+  if (clean === "/chat") return { view: "chat" };
+  if (clean.startsWith("/chat/")) {
+    try {
+      return { view: "chat", convId: decodeURIComponent(clean.slice(6)) };
+    } catch {
+      return { view: "chat" };
+    }
+  }
+  if (clean === "/journal") return { view: "journal" };
+  if (clean === "/insights") return { view: "insights" };
+  if (clean === "/panels") return { view: "category" };
+  if (clean === "/progress") return { view: "progress" };
+  if (clean === "/agents") return { view: "agents" };
+  if (clean.startsWith("/agents/")) {
+    try {
+      return { view: "agent-edit", agentId: decodeURIComponent(clean.slice(8)) };
+    } catch {
+      return { view: "agents" };
+    }
+  }
+  if (clean === "/tasks") return { view: "task" };
+  if (clean === "/skills") return { view: "skills" };
+  if (clean === "/memory") return { view: "memory" };
+  if (clean === "/model") return { view: "model" };
+  if (clean === "/im") return { view: "im" };
+  if (clean === "/profile") return { view: "profile" };
+  return { view: "today" };
+}
+
+function pathForRoute(view: View, opts?: { convId?: string | null; agentId?: string | null }): string {
+  switch (view) {
+    case "today": return "/today";
+    case "journal": return "/journal";
+    case "insights": return "/insights";
+    case "chat": return opts?.convId ? `/chat/${encodeURIComponent(opts.convId)}` : "/chat";
+    case "category": return "/panels";
+    case "progress": return "/progress";
+    case "agents": return "/agents";
+    case "agent-edit": return opts?.agentId ? `/agents/${encodeURIComponent(opts.agentId)}` : "/agents";
+    case "task": return "/tasks";
+    case "skills": return "/skills";
+    case "memory": return "/memory";
+    case "model": return "/model";
+    case "im": return "/im";
+    case "profile": return "/profile";
+  }
+}
 
 function toggleTheme(): void {
   const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
@@ -41,8 +100,10 @@ function viewTitle(view: View): string {
   switch (view) {
     case "chat": return "对话";
     case "today": return "今天";
+    case "journal": return "生活志";
+    case "insights": return "洞察";
     case "category": return "盘面";
-    case "progress": return "成长";
+    case "progress": return "洞察";
     case "agents": return "伙伴";
     case "agent-edit": return "伙伴";
     case "task": return "提醒";
@@ -55,7 +116,7 @@ function viewTitle(view: View): string {
 }
 
 /** 「更多」标签高亮条件：抽屉开着，或当前页是抽屉专属页 */
-const MORE_VIEWS: View[] = ["category", "agents", "agent-edit", "task", "skills", "memory", "model", "im", "profile"]; // 2026-09-28 B3：盘面从底部栏下架，归入更多
+const MORE_VIEWS: View[] = ["agents", "agent-edit", "task", "skills", "memory", "model", "im", "profile"];
 
 interface SidebarProps {
   me: MeLoose;
@@ -74,6 +135,7 @@ interface SidebarProps {
   onRemoveConversation: (id: string) => void;
   /** 打标/改标/清标（null = 清除）后刷新会话列表 */
   onSetScene: (id: string, scene: string | null) => Promise<void>;
+  onOpenSearch: () => void;
   onLogout: () => void;
 }
 
@@ -138,7 +200,7 @@ function SceneEditor({ conv, scenes, onSet, onClose }: { conv: ConversationEntry
  */
 function SidebarContent({
   me, view, conversations, activeConvId, unread, convQuery, setConvQuery, sceneFilter, setSceneFilter,
-  onGo, onOpenConversation, onNewConversation, onRemoveConversation, onSetScene, onLogout,
+  onGo, onOpenConversation, onNewConversation, onRemoveConversation, onSetScene, onOpenSearch, onLogout,
 }: SidebarProps) {
   const username = me.username;
   const [menuOpen, setMenuOpen] = useState(false);
@@ -184,21 +246,31 @@ function SidebarContent({
 
   return (
     <>
-      {/* 品牌 */}
-      <div className="flex items-center gap-2 px-4 py-5">
-        <Prism className="h-6 w-6" />
-        <span className="text-lg font-semibold tracking-tight text-ink">OpenPrism</span>
+      {/* 品牌 + 全局搜索触发 */}
+      <div className="flex items-center justify-between gap-2 px-4 py-5">
+        <div className="flex items-center gap-2">
+          <Prism className="h-6 w-6" />
+          <span className="text-lg font-semibold tracking-tight text-ink">OpenPrism</span>
+        </div>
+        <button
+          type="button"
+          onClick={onOpenSearch}
+          title="全局搜索 (Ctrl+K)"
+          className="rounded-md border border-line bg-surface px-2 py-1 text-[10px] text-ink3 transition hover:border-accent hover:text-ink"
+        >
+          ⌘K
+        </button>
       </div>
 
-      {/* 主导航 */}
+      {/* 主导航：收敛为 4 核心入口 + 次级工具（提醒·伙伴） */}
       <nav className="space-y-1 px-3">
+        {navItem("today", "今日", TodayIcon)}
+        {navItem("journal", "生活志", CategoryIcon)}
+        {navItem("insights", "洞察", ProgressIcon)}
         {navItem("chat", "对话", ChatIcon)}
-        {navItem("today", "今天", TodayIcon)}
-        {navItem("progress", "成长", ProgressIcon)}
         <div className="mx-3 my-2 border-t border-line" />
-        {navItem("category", "盘面", CategoryIcon)}
-        {navItem("agents", "伙伴", AgentsIcon)}
         {navItem("task", "提醒", TaskIcon, unread)}
+        {navItem("agents", "伙伴", AgentsIcon)}
       </nav>
 
       {/* 会话记录（置顶在前，其余按时间倒序；支持搜索与删除） */}
@@ -359,14 +431,55 @@ function SidebarContent({
  * 窄屏 = 顶栏（菜单按钮 + 页名）+ 内容区 + 底部五项标签栏，菜单收进抽屉。
  */
 function Shell({ me, onFaceSaved, onLogout }: { me: MeLoose; onFaceSaved: (next: MeLoose) => void; onLogout: () => void }) {
-  const [view, setView] = useState<View>("chat");
+  const initialRoute = parseRoute(window.location.pathname);
+  const [view, setView] = useState<View>(initialRoute.view);
   const [conversations, setConversations] = useState<ConversationEntry[]>([]);
-  const [activeConvId, setActiveConvId] = useState<string | null>(null);
-  const [editingAgentId, setEditingAgentId] = useState<string | null>(null);
+  const [activeConvId, setActiveConvId] = useState<string | null>(initialRoute.convId ?? null);
+  const [editingAgentId, setEditingAgentId] = useState<string | null>(initialRoute.agentId ?? null);
   const [unread, setUnread] = useState(0);
   const [convQuery, setConvQuery] = useState("");
   const [sceneFilter, setSceneFilter] = useState("all");
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const drawerPushedRef = useRef(false);
+  const activeConvRef = useRef<string | null>(initialRoute.convId ?? null);
+  activeConvRef.current = activeConvId;
+
+  const openDrawer = useCallback(() => {
+    if (!drawerPushedRef.current) {
+      history.pushState({ opDrawer: true }, "", `${window.location.pathname}${window.location.search}`);
+      drawerPushedRef.current = true;
+    }
+    setDrawerOpen(true);
+  }, []);
+
+  const closeDrawerOnly = useCallback(() => {
+    setDrawerOpen(false);
+    if (drawerPushedRef.current) {
+      drawerPushedRef.current = false;
+      history.back();
+    }
+  }, []);
+
+  const pushRoute = useCallback((nextView: View, opts?: { convId?: string | null; agentId?: string | null; replace?: boolean }) => {
+    const target = pathForRoute(nextView, opts);
+    if (drawerPushedRef.current) {
+      drawerPushedRef.current = false;
+      setDrawerOpen(false);
+      if (window.location.pathname === target) {
+        history.back();
+      } else {
+        history.replaceState(null, "", target);
+      }
+      return;
+    }
+    setDrawerOpen(false);
+    if (window.location.pathname === target) {
+      if (window.location.search !== "") history.replaceState(null, "", target);
+      return;
+    }
+    if (opts?.replace) history.replaceState(null, "", target);
+    else history.pushState(null, "", target);
+  }, []);
 
   const reloadConversations = useCallback(async () => {
     const list = await api.listConversations();
@@ -374,15 +487,39 @@ function Shell({ me, onFaceSaved, onLogout }: { me: MeLoose; onFaceSaved: (next:
     return list;
   }, []);
 
-  // 技能卡片「使用」→ 预填 /技能名 并跳回对话（2026-10-21 技能系统）
+  // 统一处理 `/` 规范化（保留 query 如 ?from=wecom）与单点 popstate（兼顾抽屉返回键与路由前进/后退）
   useEffect(() => {
-    const goChat = (): void => setView("chat");
-    window.addEventListener("op-go-chat", goChat);
-    return () => window.removeEventListener("op-go-chat", goChat);
+    if (window.location.pathname === "/") {
+      history.replaceState(null, "", `/today${window.location.search}`);
+    }
+    const onPop = () => {
+      if (drawerPushedRef.current) {
+        drawerPushedRef.current = false;
+        setDrawerOpen(false);
+        return;
+      }
+      const parsed = parseRoute(window.location.pathname);
+      setRouteSearch(window.location.search);
+      setView(parsed.view);
+      if (parsed.convId !== undefined) setActiveConvId(parsed.convId);
+      setEditingAgentId(parsed.agentId ?? null);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
   }, []);
 
+  // 技能卡片「使用」→ 预填 /技能名 并跳回对话（2026-10-21 技能系统）
   useEffect(() => {
-    // 确保至少一个会话并选中最近——集中在壳子做，避免页面各自挂载时竞态建空会话
+    const goChat = (): void => {
+      setView("chat");
+      pushRoute("chat", { convId: activeConvRef.current });
+    };
+    window.addEventListener("op-go-chat", goChat);
+    return () => window.removeEventListener("op-go-chat", goChat);
+  }, [pushRoute]);
+
+  useEffect(() => {
+    // 确保至少一个会话并选中最近——集中在壳子做，避免页面各自挂载时竞态建空会话；失效 /chat/<dead> 同步纠偏 URL
     void (async () => {
       let list = await api.listConversations();
       if (list.length === 0) {
@@ -390,7 +527,12 @@ function Shell({ me, onFaceSaved, onLogout }: { me: MeLoose; onFaceSaved: (next:
         list = await api.listConversations();
       }
       setConversations(list);
-      setActiveConvId((cur) => cur ?? list[0]?.id ?? null);
+      const cur = activeConvRef.current;
+      const valid = cur && list.some((c) => c.id === cur) ? cur : list[0]?.id ?? null;
+      setActiveConvId(valid);
+      if (valid !== cur && parseRoute(window.location.pathname).view === "chat") {
+        history.replaceState(null, "", pathForRoute("chat", { convId: valid }));
+      }
     })().catch(() => undefined);
   }, []);
 
@@ -410,29 +552,16 @@ function Shell({ me, onFaceSaved, onLogout }: { me: MeLoose; onFaceSaved: (next:
     if (!live) setSceneFilter("all");
   }, [conversations, sceneFilter]);
 
-  // 窄屏抽屉的安卓返回键：打开时压一条历史，返回键只关抽屉，不退出页面
-  useEffect(() => {
-    if (!drawerOpen) return;
-    const onPop = () => setDrawerOpen(false);
-    window.addEventListener("popstate", onPop);
-    history.pushState({ opDrawer: true }, "");
-    return () => {
-      window.removeEventListener("popstate", onPop);
-      // 经遮罩/关闭按钮收起（而非返回键）时，弹掉本效果压入的那条历史
-      if ((history.state as { opDrawer?: boolean } | null)?.opDrawer === true) history.back();
-    };
-  }, [drawerOpen]);
-
   const go = (next: View) => {
     setView(next);
     if (next === "agents") setEditingAgentId(null); // 从抽屉回伙伴列表时清掉编辑态
-    setDrawerOpen(false);
+    pushRoute(next, { convId: next === "chat" ? activeConvId : undefined });
   };
 
   const openConversation = (id: string) => {
     setActiveConvId(id);
     setView("chat");
-    setDrawerOpen(false);
+    pushRoute("chat", { convId: id });
   };
 
   const newConversation = async () => {
@@ -440,14 +569,18 @@ function Shell({ me, onFaceSaved, onLogout }: { me: MeLoose; onFaceSaved: (next:
     await reloadConversations();
     setActiveConvId(entry.id);
     setView("chat");
-    setDrawerOpen(false);
+    pushRoute("chat", { convId: entry.id });
   };
 
   const removeConversation = async (id: string) => {
     if (!window.confirm("删除这个对话？消息将一并删除，不可恢复。")) return;
     await api.deleteConversation(id);
     const list = await reloadConversations();
-    setActiveConvId((cur) => (cur === id ? list[0]?.id ?? null : cur));
+    const nextId = activeConvRef.current === id ? (list[0]?.id ?? null) : activeConvRef.current;
+    setActiveConvId(nextId);
+    if (activeConvRef.current === id && view === "chat") {
+      pushRoute("chat", { convId: nextId, replace: true });
+    }
   };
 
   // 场景打标（2026-10-12 工作台化一期）：落库后刷新列表；当前过滤场景被清空到无人使用时目录自然消失
@@ -455,6 +588,33 @@ function Shell({ me, onFaceSaved, onLogout }: { me: MeLoose; onFaceSaved: (next:
     await api2.setConversationScene(id, scene);
     await reloadConversations();
   };
+
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [routeSearch, setRouteSearch] = useState(() => window.location.search);
+
+  // Ctrl+K / Cmd+K 全局搜索快捷键
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setSearchOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  const navigateByUrl = useCallback((rawUrl: string) => {
+    if (!rawUrl.startsWith("/") || rawUrl.startsWith("//")) return;
+    const u = new URL(rawUrl, window.location.origin);
+    if (u.origin !== window.location.origin) return;
+    const parsed = parseRoute(u.pathname);
+    history.pushState(null, "", `${u.pathname}${u.search}`);
+    setRouteSearch(u.search);
+    setView(parsed.view);
+    if (parsed.convId !== undefined) setActiveConvId(parsed.convId);
+    setEditingAgentId(parsed.agentId ?? null);
+  }, []);
 
   const sidebarProps = {
     me,
@@ -471,6 +631,7 @@ function Shell({ me, onFaceSaved, onLogout }: { me: MeLoose; onFaceSaved: (next:
     onNewConversation: () => void newConversation(),
     onRemoveConversation: (id: string) => void removeConversation(id),
     onSetScene: setConversationScene,
+    onOpenSearch: () => setSearchOpen(true),
     onLogout,
   };
   const moreActive = drawerOpen || MORE_VIEWS.includes(view);
@@ -486,13 +647,21 @@ function Shell({ me, onFaceSaved, onLogout }: { me: MeLoose; onFaceSaved: (next:
         {/* 窄屏顶栏：菜单按钮 + 当前页名 */}
         <header className="flex items-center gap-2 border-b border-line bg-surface2 px-2 py-2 md:hidden">
           <button
-            onClick={() => setDrawerOpen(true)}
+            onClick={openDrawer}
             aria-label="打开菜单"
             className="rounded-lg p-2 text-ink2 transition hover:bg-surface"
           >
             <MenuIcon className="h-5 w-5" />
           </button>
           <span className="flex-1 truncate text-[15px] font-semibold text-ink">{viewTitle(view)}</span>
+          <button
+            type="button"
+            onClick={() => setSearchOpen(true)}
+            aria-label="全局搜索"
+            className="rounded-lg border border-line bg-surface px-2 py-1 text-[11px] text-ink3"
+          >
+            搜索
+          </button>
           {unread > 0 && view !== "task" && (
             <span className="num rounded-full bg-warm px-2 py-0.5 text-[11px] font-semibold text-white">{unread}</span>
           )}
@@ -512,17 +681,30 @@ function Shell({ me, onFaceSaved, onLogout }: { me: MeLoose; onFaceSaved: (next:
           )}
           {view !== "chat" && (
             <div className="h-full overflow-y-auto">
-              {view === "today" && <Today />}
-              {view === "category" && <Panels />}
-              {view === "progress" && <Progress />}
+              {view === "today" && <Today onOpenExperiments={() => navigateByUrl("/insights?tab=rhythm")} />}
+              {view === "journal" && (() => {
+                const sp = new URLSearchParams(routeSearch);
+                const t = sp.get("tab");
+                const jTab: JournalTab = t === "edition" || t === "artifacts" ? t : "day";
+                const jDate = sp.get("date") ?? undefined;
+                return <Journal initialTab={jTab} initialDate={jDate} />;
+              })()}
+              {view === "insights" && (() => {
+                const sp = new URLSearchParams(routeSearch);
+                const t = sp.get("tab");
+                const iTab: InsightsTab = t === "execution" || t === "metrics" || t === "rhythm" ? t : "overview";
+                return <Insights initialTab={iTab} onOpenMemory={() => go("memory")} />;
+              })()}
+              {view === "category" && <Insights initialTab="metrics" onOpenMemory={() => go("memory")} />}
+              {view === "progress" && <Insights initialTab="execution" onOpenMemory={() => go("memory")} />}
               {view === "agents" && (
                 <Agents
-                  onEdit={(id) => { setEditingAgentId(id); setView("agent-edit"); }}
-                  onCreated={(id) => { setEditingAgentId(id); setView("agent-edit"); }}
+                  onEdit={(id) => { setEditingAgentId(id); setView("agent-edit"); pushRoute("agent-edit", { agentId: id }); }}
+                  onCreated={(id) => { setEditingAgentId(id); setView("agent-edit"); pushRoute("agent-edit", { agentId: id }); }}
                 />
               )}
               {view === "agent-edit" && editingAgentId && (
-                <AgentEdit agentId={editingAgentId} onBack={() => { setEditingAgentId(null); setView("agents"); }} />
+                <AgentEdit agentId={editingAgentId} onBack={() => { setEditingAgentId(null); setView("agents"); pushRoute("agents"); }} />
               )}
               {view === "task" && <Tasks unread={unread} onUnreadChange={setUnread} />}
               {view === "skills" && <Skills />}
@@ -535,13 +717,16 @@ function Shell({ me, onFaceSaved, onLogout }: { me: MeLoose; onFaceSaved: (next:
         </main>
 
         {/* 窄屏底部标签栏：四主页面 + 更多（开抽屉） */}
-        <BottomTabs view={view} moreActive={moreActive} unread={unread} onPick={go} onMore={() => setDrawerOpen(true)} />
+        <BottomTabs view={view} moreActive={moreActive} unread={unread} onPick={go} onMore={openDrawer} />
       </div>
 
       {/* 窄屏抽屉：遮罩 + 左滑面板，装同一份侧栏内容 */}
-      <Drawer open={drawerOpen} onClose={() => setDrawerOpen(false)}>
+      <Drawer open={drawerOpen} onClose={closeDrawerOnly}>
         <SidebarContent {...sidebarProps} />
       </Drawer>
+
+      {/* Ctrl+K 全局跨四域搜索 */}
+      <GlobalSearch open={searchOpen} onClose={() => setSearchOpen(false)} onNavigate={navigateByUrl} />
     </div>
   );
 }
@@ -585,6 +770,7 @@ export function App() {
         onFaceSaved={setMe}
         onLogout={() => {
           void api.logout().catch(() => undefined);
+          history.replaceState(null, "", "/today");
           setMe(null);
         }}
       />

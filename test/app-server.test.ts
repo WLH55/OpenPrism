@@ -892,11 +892,20 @@ describe("HTTP API 批次4（盘面/成长/合并归档/硬化）", () => {
     expect(names).toContain("盘面运动");
     expect(names).toContain("盘面餐饮");
 
-    const category = (await (await fetch(`${baseUrl}/api/panels/category/盘面运动?period=week`, { headers: { cookie } })).json()) as { count: number; daily: unknown[] };
+    const overview = (await (await fetch(`${baseUrl}/api/panels/overview?period=week&tz=480`, { headers: { cookie } })).json()) as {
+      count: number;
+      daily: unknown[];
+      unitGroups: unknown[];
+    };
+    expect(overview.count).toBeGreaterThanOrEqual(2);
+    expect(overview.daily).toHaveLength(30);
+    expect(Array.isArray(overview.unitGroups)).toBe(true);
+
+    const category = (await (await fetch(`${baseUrl}/api/panels/category/盘面运动?period=week&tz=480`, { headers: { cookie } })).json()) as { count: number; daily: unknown[] };
     expect(category.count).toBe(1);
     expect(category.daily).toHaveLength(30);
 
-    const progress = (await (await fetch(`${baseUrl}/api/panels/progress`, { headers: { cookie } })).json()) as { streakDays: number; trend14: unknown[] };
+    const progress = (await (await fetch(`${baseUrl}/api/panels/progress?tz=480`, { headers: { cookie } })).json()) as { streakDays: number; trend14: unknown[] };
     expect(progress.streakDays).toBeGreaterThanOrEqual(1);
     expect(progress.trend14).toHaveLength(14);
 
@@ -1772,5 +1781,32 @@ describe("技能绑定裁决与热更（2026-10-21）", () => {
     const after = await sendAndSnapshot();
     expect(after).toContain("load_skill");
     expect(after).toContain("read_skill_file");
+  });
+
+  it("SPA History Fallback 与参数校验：非静态路由（含点号动态段）回退 index.html；缺失静态资源/尾斜杠/非法 tz 严控", async () => {
+    const tmpStatic = await mkdtemp(join(tmpdir(), "op-spa-"));
+    await writeFile(join(tmpStatic, "index.html"), "<!doctype html><div id='root'>SPA</div>", "utf8");
+    const spaServer = createAppServer({ ...serverDeps, staticDir: tmpStatic });
+    await new Promise<void>((resolve) => spaServer.listen(0, "127.0.0.1", resolve));
+    const spaUrl = `http://127.0.0.1:${(spaServer.address() as { port: number }).port}`;
+    try {
+      const todayRes = await fetch(`${spaUrl}/today?from=wecom`);
+      expect(todayRes.status).toBe(200);
+      expect(await todayRes.text()).toContain("SPA");
+
+      const dottedRoute = await fetch(`${spaUrl}/chat/conv.1`);
+      expect(dottedRoute.status).toBe(200);
+      expect(await dottedRoute.text()).toContain("SPA");
+
+      expect((await fetch(`${spaUrl}/assets/nonexistent.js`)).status).toBe(404);
+      expect((await fetch(`${spaUrl}/assets/nonexistent.js/`)).status).toBe(404);
+      expect((await fetch(`${spaUrl}/assets/`)).status).toBe(404);
+      expect((await fetch(`${spaUrl}/api/nonexistent`, { headers: { cookie } })).status).toBe(404);
+      expect((await fetch(`${spaUrl}/api/panels/progress?tz=abc`, { headers: { cookie } })).status).toBe(400);
+      expect((await fetch(`${spaUrl}/api/panels/overview?tz=9999`, { headers: { cookie } })).status).toBe(400);
+    } finally {
+      await new Promise<void>((resolve) => spaServer.close(() => resolve()));
+      await rm(tmpStatic, { recursive: true, force: true });
+    }
   });
 });

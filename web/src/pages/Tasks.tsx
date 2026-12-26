@@ -543,8 +543,10 @@ export function Tasks({ unread, onUnreadChange }: { unread: number; onUnreadChan
   const [notifications, setNotifications] = useState<NotificationLoose[]>([]);
   // 内置三件套模板（评审 2026-09-29 #13 单源）：服务端 BUILTIN_TASK_DEFS 投影，模板按钮唯一文案来源
   const [templates, setTemplates] = useState<{ builtin: string; title: string; instruction: string; trigger: TaskTriggerLoose; label: string }[] | null>(null);
+  const [recipes, setRecipes] = useState<{ id: string; title: string; description: string; instruction: string; trigger: TaskTriggerLoose; label: string }[]>([]);
   useEffect(() => {
     void api3.taskTemplates().then(setTemplates).catch(() => undefined);
+    void api3.taskRecipes().then(setRecipes).catch(() => undefined);
   }, []);
   const applyTemplate = (t: { title: string; instruction: string; trigger: TaskTriggerLoose }): void => {
     setTitle(t.title);
@@ -810,6 +812,22 @@ export function Tasks({ unread, onUnreadChange }: { unread: number; onUnreadChan
               );
             })}
           </div>
+          {recipes.length > 0 && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <span className="text-xs text-ink3">推荐配方：</span>
+              {recipes.map((r) => (
+                <button
+                  key={r.id}
+                  type="button"
+                  title={r.description}
+                  className="rounded-lg border border-dashed border-accent/50 bg-accent3/40 px-2.5 py-1.5 text-xs text-accent transition hover:border-accent hover:bg-accent3"
+                  onClick={() => applyTemplate(r)}
+                >
+                  ✨ {r.title}（{r.label}）
+                </button>
+              ))}
+            </div>
+          )}
           <textarea
             className={`${inputCls} mt-2 w-full`}
             rows={2}

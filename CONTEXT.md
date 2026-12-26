@@ -137,8 +137,20 @@ _Avoid_: 六大维度、预设分类
 _Avoid_: 分组、文件夹、工作区
 
 **自定义卡片（Widget）**:
-「今天」页驾驶舱上的配置驱动小卡（2026-10-12 工作台化一期）——「让 Agent 造面板」的最小形态。kind 固定枚举：note 便签（标题+正文）/ progress 进度（value/target，允许超额、进度条 UI 封顶）。Agent 经 create_widget / update_widget / delete_widget / list_widgets 四工具创建更新（create 描述内嵌需求闸门：用途/数据来源/更新方式不明先问），用户在「今天」页就地编辑（±/输值/改文/删）；不做任意 HTML 渲染，配置服务端校验。存储 widgets 表逐行，按创建序。
+「今天」页驾驶舱上的配置驱动小卡（2026-10-12 工作台化一期；2026-12-26 P2 扩展为 6 类活卡片）：`note` 便签 / `progress` 进度 / `metric` 账本指标自动汇总（含 14 天走势与期末预测）/ `habit_grid` 习惯点阵 / `feed` AI 外部简报动态（严格校验 `http`/`https` 链接）/ `checklist` 勾选清单。`GET /api/widgets?tz=` 经纯函数 `hydrateWidgets` 做 0-token 实时水合；Agent 仍经 `create_widget` / `update_widget` / `delete_widget` / `list_widgets` 四工具操作（`create_widget` 内嵌用途/数据从哪来/更新方式需求闸门），用户在「今日」页可就地新建与编辑；不做任意 HTML 渲染。存储 `widgets` 表，存量库经 `ensureWidgetKinds` 幂等事务迁移。
 _Avoid_: 小组件、插件、仪表盘（泛指时）
+
+**洞察（Insights）**:
+统一四域个人数据分析视图（`/insights`：`总览` / `执行` / `指标` / `节律与我`），合并原 `/panels` 与 `/progress` 路由（保留旧路径兼容）。严格按量纲与周期隔离，零第三方图表依赖（`web/src/charts/` 纯自研 React + SVG），含 90 天双层日历热力、累计进度面积图、信号趋势与 7 日均线、多周习惯矩阵、7×12 活跃时段矩阵、关键习惯带动哑铃图与负荷曲线。
+_Avoid_: 报表中心、BI 大屏
+
+**生活志（Journal）**:
+确定性 0-token 个人编年史视图（`/journal`）：含 **日胶囊**（账本流水、打卡、对话片段、照片墙、记忆、通知四岛聚合）、**周期刊**（ISO 周刊 `YYYY-Www` 与月刊 `YYYY-MM`）、**产物架**（技能 `〔artifact〕` 产物与带 Markdown 执行指南的计划）。严格按 `uid` 隔离，图片走 `/api/conversations/:cid/blobs/:ref` 鉴权路径。
+_Avoid_: 博客、相册、聊天记录导出
+
+**个人实验（Experiment）**:
+「洞察 → 节律与我」中的 3–30 天 Before/After 自我验证机制（`experiments` 表）：发起时自动冻结实验开始前 7 天基线快照（`checkins` 日均打卡 / `habit` 习惯达成率 / `category` 分类日均或均值），实时对比实验期当前值与变化幅度，支持结项记录结论与「今日」页单行进度条提醒。
+_Avoid_: OKR、长期目标（目标层级已于 2026-09-30 下线）
 
 **长期记忆（Memory）**:
 跨会话、跨智能体共享的关于用户本人的持久事实。条目式三态模型（2026-12-25 重构）：kind（画像/偏好/事实/任务/兴趣/状态）× status（生效中/待确认/已被更新/已归档）× origin（显式/后台/手动）；仅单值槽位（`slot_key`）与 `state` 允许覆写，同主题多 `fact` 并存；`state` 默认 14 天 TTL 到期归档；矛盾用 supersede 链不删除；用户删除/结束状态走墓碑防复活；推断只进待确认且绝不覆盖生效条目，`manual`/`explicit`/`interest` 全路径免疫。仅从用户真实对话提取（已切断账本/任务/助手自激回声）；检索 = Node 22 原生 SQLite FTS5 BM25 + 停用词过滤 + 门控向量校准融合 + 会话级 Sticky Query；常驻池溢出项降级进情境候选池（0% 盲区）；模型工具 = `save_preference` / `search_memory` / `manage_memory`。
