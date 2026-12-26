@@ -191,6 +191,109 @@ function decodeXmlEntities(text: string): string {
     .replace(/&amp;/g, "&");
 }
 
+/** 将模型输出的 Markdown 转为适合个人微信纯文本阅读的排版（仅用于企业微信出站；Web 端仍保留原 Markdown） */
+export function formatWecomPlainText(text: string): string {
+  const cleanInline = (line: string): string => {
+    const slots: string[] = [];
+    const stash = (value: string): string => {
+      const idx = slots.length;
+      slots.push(value);
+      return `\u0000S${idx}\u0000`;
+    };
+    let out = line.replace(/(`+)([^`\n]+?)\1/g, (_, _ticks: string, code: string) => stash(code));
+    // 图片与链接（支持 URL 内单层括号；URL 入保护槽避免被后续行内样式正则破坏）
+    out = out.replace(/!\[([^\]]*)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"[^"]*")?\)/g, (_, alt: string) => alt.trim() || "图片");
+    out = out.replace(/\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+"[^"]*")?\)/g, (_, label: string, url: string) => {
+      const l = label.trim();
+      const u = url.trim();
+      return l === u ? stash(u) : `${l}（${stash(u)}）`;
+    });
+    out = out.replace(/https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*/g, (url) => stash(url));
+    out = out.replace(/\*\*\*((?:(?!\*\*\*).)+?)\*\*\*/g, (_, s: string) => s.trim());
+    out = out.replace(/\*\*((?:(?!\*\*).)+?)\*\*/g, (_, s: string) => s.trim());
+    out = out.replace(/~~((?:(?!~~).)+?)~~/g, "$1");
+    out = out.replace(/(?<![\w*.)\]/])\*([^\s*.](?:[^*\n]*?[^\s*])?)\*(?![\w*(/])/g, "$1");
+    out = out.replace(/\\([\\`*_{}[\]()#+\-.!~|])/g, "$1");
+    out = out.replace(/\u0000S(\d+)\u0000/g, (_, idx: string) => slots[Number(idx)] ?? "");
+    return out;
+  };
+
+  const splitTableCells = (rowBody: string): string[] => {
+    const cells: string[] = [];
+    let cur = "";
+    let inTick = false;
+    for (let i = 0; i < rowBody.length; i++) {
+      const ch = rowBody[i]!;
+      if (ch === "\\" && rowBody[i + 1] === "|") {
+        cur += "|";
+        i++;
+      } else if (ch === "`") {
+        inTick = !inTick;
+        cur += ch;
+      } else if (ch === "|" && !inTick) {
+        cells.push(cur);
+        cur = "";
+      } else {
+        cur += ch;
+      }
+    }
+    cells.push(cur);
+    return cells.map((c) => cleanInline(c.trim())).filter((c) => c !== "");
+  };
+
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const out: string[] = [];
+  let inCode = false;
+  for (const raw of lines) {
+    if (!inCode && /^\s*```[^`]*$/.test(raw)) {
+      inCode = true;
+      continue;
+    }
+    if (inCode) {
+      if (/^\s*```\s*$/.test(raw)) {
+        inCode = false;
+      } else {
+        out.push(raw);
+      }
+      continue;
+    }
+    const line = raw.replace(/^\s*(?:>\s?)+/, "");
+    if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) {
+      out.push("");
+      continue;
+    }
+    if (/^\s*\|(?:\s*:?-{2,}:?\s*\|)+\s*$/.test(line)) {
+      continue;
+    }
+    const tableRow = /^\s*\|(.+)\|\s*$/.exec(line);
+    if (tableRow) {
+      const cells = splitTableCells(tableRow[1]!);
+      if (cells.length > 0) out.push(cells.join(" · "));
+      continue;
+    }
+    const heading = /^\s*#{1,6}\s+(.+)$/.exec(line);
+    if (heading) {
+      const title = cleanInline(heading[1]!.replace(/\s+#+\s*$/, "")).trim();
+      out.push(title.startsWith("【") ? title : `【${title}】`);
+      continue;
+    }
+    const boldHeading = /^\s*\*\*((?:(?!\*\*).)+?)\*\*\s*$/.exec(line);
+    if (boldHeading) {
+      const title = cleanInline(boldHeading[1]!).trim();
+      const isShortTitle = title.length > 0 && title.length <= 30 && !/[。！？.!?：:]$/.test(title) && !title.startsWith("【");
+      out.push(isShortTitle ? `【${title}】` : title);
+      continue;
+    }
+    const bullet = /^(\s*)[-*+]\s+(.*)$/.exec(line);
+    if (bullet) {
+      out.push(`${bullet[1]}• ${cleanInline(bullet[2]!)}`);
+      continue;
+    }
+    out.push(cleanInline(line));
+  }
+  return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 /** 按 UTF-8 字节上限码点安全分段（优先换行边界，emoji 代理对不撕裂，永不丢字） */
 export function splitWecomSegments(text: string, maxBytes = WECOM_SEND_MAX_BYTES): string[] {
   if (maxBytes < 4) throw new Error(`分段字节上限必须 ≥ 4：${maxBytes}`);
@@ -802,7 +905,8 @@ export class WecomBridge {
 
   private async pushToUser(uid: string, cfg: DecryptedWecomConfig, toUser: string, text: string): Promise<WecomPushOutcome> {
     try {
-      for (const segment of splitWecomSegments(text, WECOM_SEND_MAX_BYTES)) {
+      const plain = formatWecomPlainText(text) || text;
+      for (const segment of splitWecomSegments(plain, WECOM_SEND_MAX_BYTES)) {
         await this.sendSingleSegment(uid, cfg, toUser, segment);
       }
       this.deps.db.prepare("UPDATE wecom_binds SET last_push_ts = ?, last_push_err = NULL WHERE uid = ?").run(this.now(), uid);

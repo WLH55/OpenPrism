@@ -11,6 +11,7 @@ import {
   computeWecomSignature,
   decryptWecomMessage,
   encryptWecomMessage,
+  formatWecomPlainText,
   parseWecomXml,
   splitWecomSegments,
   verifyWecomSignature,
@@ -135,6 +136,68 @@ describe("WXBizMsgCrypt 与工具函数", () => {
     }
     expect(segments.join("")).toBe(chunk);
   });
+
+  it("formatWecomPlainText 清洗 Markdown 语法且不误伤代码块、URL、通配符与表达式", () => {
+    const md = [
+      "### 今日摘要",
+      "### 讨论 C++ 与 C#",
+      "",
+      "**今日必做三件事**",
+      "1. **周六·有氧 30-35 分钟**——今天的正课",
+      "2. **周末刷算法题（0/3） **——留个头",
+      "**这是一句以句号结尾的加粗整句，不应加方括号。**",
+      "**A** 和 **B**",
+      "",
+      "> > - **嵌套引用条目**与 ~~删除线~~ 和 ***粗斜***",
+      "",
+      "**风险提示**",
+      "- 指标 `notify_channel` 与 foo__bar__baz、src/__init__.py 保持原样",
+      "- 匹配 *.ts、*.js，计算 3 * 5 = 15、2*3*4、(a + b)*(c + d) + (e + f)*(g + h)",
+      "- 查看 [init](https://github.com/a/b/__init__.py)、[Py](https://en.wikipedia.org/wiki/Python_(programming_language)) 和 *重点* 词",
+      "- 裸链接 https://example.com/*foo*/a~~b~~ 与 [![图](https://a.com/x.png)](https://b.com) 和 ![](https://a.com/y.png)",
+      "- 单行代码 ```inline_code``` 后面的 **加粗** 照常清洗",
+      "",
+      "---",
+      "",
+      "| 项目 | 表达式 |",
+      "| --- | --- |",
+      "| 有氧 | `a | b` |",
+      "",
+      "| 单列 |",
+      "| --- |",
+      "| 值 |",
+      "",
+      "```ts",
+      "const a = **not_bold**;",
+      "```",
+    ].join("\n");
+    const out = formatWecomPlainText(md);
+    const bodyWithoutCode = out.replace("const a = **not_bold**;", "");
+    expect(bodyWithoutCode).not.toContain("**");
+    expect(out).not.toContain("###");
+    expect(out).not.toContain("```");
+    expect(out).toContain("【今日摘要】");
+    expect(out).toContain("【讨论 C++ 与 C#】");
+    expect(out).toContain("【今日必做三件事】");
+    expect(out).toContain("1. 周六·有氧 30-35 分钟——今天的正课");
+    expect(out).toContain("2. 周末刷算法题（0/3）——留个头");
+    expect(out).toContain("这是一句以句号结尾的加粗整句，不应加方括号。");
+    expect(out).not.toContain("【这是一句");
+    expect(out).toContain("A 和 B");
+    expect(out).toContain("• 嵌套引用条目与 删除线 和 粗斜");
+    expect(out).toContain("【风险提示】");
+    expect(out).toContain("• 指标 notify_channel 与 foo__bar__baz、src/__init__.py 保持原样");
+    expect(out).toContain("• 匹配 *.ts、*.js，计算 3 * 5 = 15、2*3*4、(a + b)*(c + d) + (e + f)*(g + h)");
+    expect(out).toContain("• 查看 init（https://github.com/a/b/__init__.py）、Py（https://en.wikipedia.org/wiki/Python_(programming_language)） 和 重点 词");
+    expect(out).toContain("• 裸链接 https://example.com/*foo*/a~~b~~ 与 图（https://b.com） 和 图片");
+    expect(out).toContain("• 单行代码 inline_code 后面的 加粗 照常清洗");
+    expect(out).toContain("项目 · 表达式\n有氧 · a | b");
+    expect(out).toContain("单列\n值");
+    expect(out).toContain("const a = **not_bold**;");
+    // 标题超长空格无 ReDoS 且去闭合 #
+    expect(formatWecomPlainText(`# a${" ".repeat(2000)}x ###`)).toBe(`【a${" ".repeat(2000)}x】`);
+    expect(formatWecomPlainText("---")).toBe("");
+  });
 });
 
 describe("WecomBridge 回调、媒体与令牌治理", () => {
@@ -256,11 +319,12 @@ describe("WecomBridge 回调、媒体与令牌治理", () => {
 
     bridge.saveConfig("u1", { corpId: CORP_ID, agentId: 1000003, secret: "sec", token: TOKEN, encodingAesKey: AES_KEY, allowUser: "lathan" });
 
-    // 并发两条 pushToWechat → single-flight 仅拉 1 次 token
-    const [r1, r2] = await Promise.all([bridge.pushToWechat("u1", "消息1"), bridge.pushToWechat("u1", "消息2")]);
+    // 并发两条 pushToWechat → single-flight 仅拉 1 次 token（顺便验证 Markdown 出站转为纯文本）
+    const [r1, r2] = await Promise.all([bridge.pushToWechat("u1", "**消息1**\n- 条目"), bridge.pushToWechat("u1", "消息2")]);
     expect(r1.delivered).toBe(true);
     expect(r2.delivered).toBe(true);
     expect(tokenFetches).toBe(1);
+    expect(sentTexts).toContain("【消息1】\n• 条目");
 
     // 第 3 次发送遭遇 42001 → 自动重签 tok-2 并成功
     const r3 = await bridge.pushToWechat("u1", "消息3");
