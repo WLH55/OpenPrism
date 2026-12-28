@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from "vitest";
 import { AgentStore, validateIdentityPatch } from "../src/app/agents";
-import { composeAssistantPrompt, dateLine } from "../src/app/persona";
+import { composeAssistantPrompt } from "../src/app/persona";
 import { testDb } from "./helpers-db";
 
 let aidSeq = 0; // 同一 db 内多次 create 需唯一主键
@@ -11,24 +11,18 @@ const store = () =>
   new AgentStore({ db: testDb(), now: () => 1000, randomUUID: () => `aid-${++aidSeq}` });
 
 describe("composeAssistantPrompt", () => {
-  const NOW = () => Date.UTC(2026, 8, 3, 12, 0, 0);
-
-  it("人设 + 纪律齐全且全稳定（无日期/记忆——2026-10-14 起走回合上下文注入）；默认身份在人设缺省时兜底", () => {
+  it("人设 + 纪律齐全且全稳定（无日期/记忆——日期走投影时间锚、记忆走回合上下文）；默认身份在人设缺省时兜底", () => {
     const withPersona = composeAssistantPrompt({
       persona: "# 学姐\n温柔毒舌，盯你作息。",
     });
     expect(withPersona).toContain("温柔毒舌");
     expect(withPersona).toContain("顺手记一笔"); // 记账纪律在守则（零工具名，2026-11-18）
     expect(withPersona).not.toContain("record_flow");
-    expect(withPersona).not.toContain("2026-09-03"); // 钟面不在 system（回合上下文注入）
+    expect(withPersona).not.toContain("2026-09-03"); // 钟面不在 system（投影唯一时间锚注入）
     expect(withPersona).not.toContain("<user_memory>"); // 记忆不在 system（回合上下文注入）
     const fallback = composeAssistantPrompt({});
     expect(fallback).toContain("OpenPrism");
     expect(fallback).not.toContain("undefined");
-  });
-
-  it("dateLine 导出：钟面行按档案时区口径（回合上下文组装用）", () => {
-    expect(dateLine(NOW(), 480)).toBe("今天是 2026-09-03 周四，用户当地时间 20:00。");
   });
 
   it("记忆段守则进 system（显式偏好才记；零工具名——用法归工具 description）", () => {

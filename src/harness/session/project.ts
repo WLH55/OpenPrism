@@ -36,15 +36,16 @@ const INTERRUPTED_TOOL_TEXT = "进程中断，此工具调用未取得结果。"
 
 const WEEKDAY_NAMES = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
-/** 历史日期锚（2026-11-09 时效可见性）：给用户消息正文注入 〔YYYY-MM-DD 周X〕 行——事件 ts + 时区偏移
- * 的纯 UTC 位移推导（与 persona.dateLine 同口径）。这是投影的确定性推导，日志原文不动（铁律 2 投影路径）。
- * 只锚用户消息（回合起点）：同回合的助手回复与工具结果继承回合日期，不再重复打标。
- * 背景：投影原本剥掉全部时间戳，模型看得见今天几号（末条钟面）却看不见历史对话发生在哪天，
- * 由此凭旧历史误判「今天已完成」并抢答打卡（2026-11-09 真机事故）。 */
+/** 唯一消息时间锚（2026-11-09 时效可见性；2026-12-28 收敛去重补全时分）：给每条用户消息正文注入
+ * 〔YYYY-MM-DD 周X HH:MM〕行——事件 ts + 时区偏移的纯 UTC 位移推导。这是投影的确定性推导，日志原文不动
+ * （铁律 2 投影路径），每条历史消息字节不可变（零 KV cache 损耗），同时覆盖 followup / steer / inject。
+ * 背景：2026-12-25 起每轮保留 event.context 后，原回合上下文 dateLine 造成重复报时与历史「今天是」冲突，
+ * 且无时分的日期锚遮蔽了顶部时刻；收敛为此处唯一时间真相，紧贴每条用户正文正上方。 */
 function anchorUserMessageDate(event: SessionEvent & { type: "user/message" }, tzOffsetMinutes: number): UserMessage {
   const shifted = new Date(event.ts + tzOffsetMinutes * 60000);
   const date = `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}-${String(shifted.getUTCDate()).padStart(2, "0")}`;
-  const line = `〔${date} ${WEEKDAY_NAMES[shifted.getUTCDay()]}〕`;
+  const clock = `${String(shifted.getUTCHours()).padStart(2, "0")}:${String(shifted.getUTCMinutes()).padStart(2, "0")}`;
+  const line = `〔${date} ${WEEKDAY_NAMES[shifted.getUTCDay()]} ${clock}〕`;
   const firstText = event.message.content.findIndex((block) => block.type === "text");
   if (firstText === -1) {
     return { ...event.message, content: [{ type: "text", text: line }, ...event.message.content] };

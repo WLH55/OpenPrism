@@ -1,6 +1,7 @@
 // 会话池：一个会话 = 一个 Agent 实例（ADR 0008 领域表）。
 // conversations 表记 title + 当前伙伴 agentId + 切换史；conversation_events 表存九事件；
-// systemPrompt 每步同步重读（人设热编辑下一步生效）；技能目录/钟面/记忆召回每回合现读，随回合上下文注入（turnContextFor）；
+// systemPrompt 每步同步重读（人设热编辑下一步生效）；模型身份行/技能目录/记忆召回每回合现读，随回合上下文注入（turnContextFor）；
+// 消息日期与时刻由投影层唯一时间锚统一注入（dateAnchorTz → 〔YYYY-MM-DD 周X HH:MM〕）；
 // 能力绑定（工具开关 + 技能 + MCP）在装配时生效；save_preference 恒可用（记忆全局唯一，D5）。
 
 import type { Agent, ContentBlock, LlmAdapter, Message, PlatformEnv, SessionEvent, SessionLog, ToolDefinition, UserMessage } from "../harness/index";
@@ -12,7 +13,7 @@ import { AgentStore, type AgentBinding } from "./agents";
 import { createReadShadowTool } from "./shadow";
 import { todayView } from "./fold";
 import { createLedgerTools, type AppTool } from "./tools";
-import { composeAssistantPrompt, dateLine } from "./persona";
+import { composeAssistantPrompt } from "./persona";
 import { createLoadSkillTool, createReadSkillFileTool, skillCatalogPrompt, type SkillMeta } from "./skills";
 import { createSkillExecTool } from "./skillexec";
 import type { DockerClient } from "./skilldocker";
@@ -835,9 +836,8 @@ export class ConversationStore {
       // 定时任务会话仅投影最近 3 个回合（日志原文保留，配合预折叠今日账本快照把 316K 压至 ~3K tokens）
       ...(conversationId.startsWith(TASK_FEED_CID_PREFIX) ? { maxRecentTurns: 3 } : {}),
       systemPrompt: () => this.composePromptWithMeta(uid, conversationId, metaOf(), presentDomains),
-      // 历史日期锚（2026-11-09 时效可见性）：每回合现读会话时区（与 turnContextFor 钟面同口径），
-      // 投影给每条用户消息注入日期行——模型由此看得见每条历史对话发生在哪天，
-      // 不再凭无时间戳的旧历史误判「今天已完成」（2026-11-09 误打卡事故根因之一）
+      // 唯一时间锚（2026-11-09 时效可见性；2026-12-28 收敛补全时分）：每回合现读用户档案时区，
+      // 投影给每条用户消息正文上方注入 〔YYYY-MM-DD 周X HH:MM〕，替代冗余回合钟面并统一覆盖 steer 通道
       dateAnchorTz: () => this.deps.tzOffsetMinutes?.(uid) ?? -new Date().getTimezoneOffset(),
       // 兜底拦截：装配期这个模型不支持图片，而请求里带了图片（历史消息/切换伙伴默认模型后的重放）→
       // 就地失败并说明原因，不把图片发给不认识的端点去猜
@@ -894,11 +894,10 @@ export class ConversationStore {
     }
   }
 
-  /** 回合上下文（2026-10-14 前缀缓存稳定化；2026-11-18 技能目录入此块）：钟面 + 模型身份行 + 技能目录 + 记忆召回块
-   *  （query = 本回合触发消息文本，向量命中可选）。目录随安装/绑定变化，与钟面同属易变内容；
-   *  注入块本就每回合重建，目录挤入零缓存代价——system 由此保持发版级稳定。 */
+  /** 回合上下文（2026-10-14 前缀缓存稳定化；2026-11-18 技能目录入此块；2026-12-28 去重移除钟面）：
+   *  模型身份行 + 技能目录 + 记忆召回块（query = 本回合触发消息文本，向量命中可选）。
+   *  日期时刻已收敛为投影层唯一时间锚（project.ts anchorUserMessageDate），不在此重复拼接。 */
   private turnContextFor(uid: string, cid: string, query: string, vectorHits?: MemoryVectorHit[], modelLine?: string): string {
-    const tz = this.deps.tzOffsetMinutes?.(uid) ?? -new Date().getTimezoneOffset();
     const binding = this.syncCurrentAgent(uid, this.dbMetaSync(uid, cid)).binding;
     const catalog = skillCatalogPrompt(this.syncBoundSkills(uid, binding));
     const memoryBlock = (this.deps.memory as unknown as { recallBlockSync(uid: string, query?: string, vectorHits?: MemoryVectorHit[]): string }).recallBlockSync(
@@ -906,7 +905,7 @@ export class ConversationStore {
       query,
       vectorHits,
     );
-    return [dateLine(this.deps.now(), tz), modelLine ?? "", catalog, memoryBlock].filter((part) => part !== "").join("\n\n");
+    return [modelLine ?? "", catalog, memoryBlock].filter((part) => part !== "").join("\n\n");
   }
 
   /** 模型身份行（2026-10-19 模型身份可见性）：AI 被问「你是什么模型」时据此如实回答；未配置返回空串（注入省略） */
@@ -916,7 +915,7 @@ export class ConversationStore {
   }
 
   /** 任务触发回合的上下文（main.ts taskRunner 直投 followup 时携带）：
-   * 钟面 + 模型身份行 + 技能目录 + 0-token 预折叠今日账本状态卡（≤900 字，常规简报 1-step 直出）+ 记忆召回 */
+   * 模型身份行 + 技能目录 + 记忆召回 + 0-token 预折叠今日账本状态卡（≤900 字，常规简报 1-step 直出） */
   async taskFeedContext(uid: string, cid: string, query: string): Promise<string> {
     const config = await this.deps.modelConfigFor(uid, this.effectiveProviderId(uid, this.dbMetaSync(uid, cid)));
     const tz = this.deps.tzOffsetMinutes?.(uid) ?? -new Date().getTimezoneOffset();
@@ -956,7 +955,7 @@ export class ConversationStore {
    * 发送一条用户消息（文本 + 附件块）：附件里的图片要求当前有效模型是多模态，否则就地拒绝（不消耗回合）。
    * 归属校验（2026-09-27 越权补齐）：会话不属于该用户时按不存在拒绝，一个字节都不写。
    * 向量预查（2026-09-18）：语义命中在回合开始前算好，随回合上下文注入（query = 本回合用户消息）；
-   * 回合上下文（2026-10-14 前缀缓存稳定化）= 钟面 + 模型身份行 + 技能目录 + 记忆召回，随 user/message 事件落日志、只对本回合 wire 生效。
+   * 回合上下文（2026-10-14 前缀缓存稳定化；2026-12-28 钟面收敛至投影时间锚）= 模型身份行 + 技能目录 + 记忆召回，随 user/message 事件落日志。
    */
   async send(
     uid: string,
@@ -1002,8 +1001,8 @@ export class ConversationStore {
 
   /**
    * 运行中插话（2026-11-10 全双工）：消息以 steer 通道插入当前回合——回合在跑时下一条模型请求前生效（当步改向），
-   * 空闲时作为下一回合开场输入（harness steer 语义）。不带回合上下文：钟面/记忆召回是回合 opener 的装配，
-   * steer 是当步补充，投影口径与 harness 一致（channel=steer 落日志，铁律 2 可重建）。
+   * 空闲时作为下一回合开场输入（harness steer 语义）。不带回合上下文（记忆召回等属回合 opener 装配），
+   * 但投影层唯一时间锚仍为其注入 〔YYYY-MM-DD 周X HH:MM〕（channel=steer 落日志，铁律 2 可重建）。
    */
   async steer(uid: string, cid: string, text: string): Promise<void> {
     if (this.ownerOf(cid) !== uid) throw new Error(`conversation "${cid}" 不存在`);

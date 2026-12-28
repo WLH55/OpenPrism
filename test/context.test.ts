@@ -565,23 +565,23 @@ describe("requestCompact 回合间隙执行（2026-10-19 手动压缩入口）",
   });
 });
 
-describe("历史日期锚（2026-11-09 时效可见性）", () => {
-  it("每条用户消息正文首块前缀当日锚行；助手消息不打标；不传 tz 与现状逐字节一致", async () => {
+describe("唯一消息时间锚（2026-11-09 时效可见性；2026-12-28 补全当地时分）", () => {
+  it("每条用户消息正文首块前缀完整时间锚；助手消息不打标；不传 tz 与现状逐字节一致", async () => {
     let nowTs = Date.UTC(2026, 10, 9, 2, 0); // 2026-11-09 02:00 UTC = 北京 10:00 周一
     const log = new InMemorySessionLog(() => nowTs);
     await log.append({ type: "user/message", channel: "followup", message: user("早上好") });
     await log.append({ type: "assistant/message", message: { role: "assistant", content: [{ type: "text", text: "早" }] } });
     const messages = deriveMessages(log.readAll(), DEFAULT_PRUNE, 480);
-    expect(messages[0]).toEqual({ role: "user", content: [{ type: "text", text: "〔2026-11-09 周一〕\n早上好" }] });
+    expect(messages[0]).toEqual({ role: "user", content: [{ type: "text", text: "〔2026-11-09 周一 10:00〕\n早上好" }] });
     expect(messages[1]).toEqual({ role: "assistant", content: [{ type: "text", text: "早" }] });
     expect(deriveMessages(log.readAll())[0]).toEqual({ role: "user", content: [{ type: "text", text: "早上好" }] });
   });
 
-  it("时区换日：UTC 16:00 + 480 → 锚落次日", async () => {
+  it("时区换日：UTC 16:00 + 480 → 锚落次日 00:00", async () => {
     const log = new InMemorySessionLog(() => Date.UTC(2026, 10, 9, 16, 0)); // 北京已是 2026-11-10 00:00 周二
     await log.append({ type: "user/message", channel: "followup", message: user("夜宵记一笔") });
     const [first] = deriveMessages(log.readAll(), DEFAULT_PRUNE, 480);
-    expect(first).toEqual({ role: "user", content: [{ type: "text", text: "〔2026-11-10 周二〕\n夜宵记一笔" }] });
+    expect(first).toEqual({ role: "user", content: [{ type: "text", text: "〔2026-11-10 周二 00:00〕\n夜宵记一笔" }] });
   });
 
   it("多块消息只在首个 text 块前缀锚；纯附件消息头部插独立锚块", async () => {
@@ -607,16 +607,27 @@ describe("历史日期锚（2026-11-09 时效可见性）", () => {
       role: "user",
       content: [
         { type: "file", name: "a.md", mediaType: "text/markdown", text: "正文" },
-        { type: "text", text: "〔2026-11-09 周一〕\n看看这个" },
+        { type: "text", text: "〔2026-11-09 周一 10:00〕\n看看这个" },
       ],
     });
     expect(messages[1]).toEqual({
       role: "user",
       content: [
-        { type: "text", text: "〔2026-11-09 周一〕" },
+        { type: "text", text: "〔2026-11-09 周一 10:00〕" },
         { type: "file", name: "b.md", mediaType: "text/markdown", text: "只有附件" },
       ],
     });
+  });
+
+  it("steer 通道（无 context）同样获得完整时间锚；同日跨分钟两轮各自保留对应时刻", async () => {
+    let nowTs = Date.UTC(2026, 11, 28, 13, 5); // 北京 2026-12-28 周一 21:05
+    const log = new InMemorySessionLog(() => nowTs);
+    await log.append({ type: "user/message", channel: "followup", message: user("先记一下") });
+    nowTs = Date.UTC(2026, 11, 28, 14, 30); // 北京 2026-12-28 周一 22:30
+    await log.append({ type: "user/message", channel: "steer", message: user("再补一句") });
+    const messages = deriveMessages(log.readAll(), DEFAULT_PRUNE, 480);
+    expect(messages[0]).toEqual({ role: "user", content: [{ type: "text", text: "〔2026-12-28 周一 21:05〕\n先记一下" }] });
+    expect(messages[1]).toEqual({ role: "user", content: [{ type: "text", text: "〔2026-12-28 周一 22:30〕\n再补一句" }] });
   });
 
   it("AgentConfig.dateAnchorTz 每回合现读：两回合跨日 → wire 用户消息锚随钟面换日", async () => {
@@ -640,8 +651,8 @@ describe("历史日期锚（2026-11-09 时效可见性）", () => {
       const last = [...messages].reverse().find((m) => m.role === "user")!;
       return (last.content.find((b) => b.type === "text") as { text: string }).text;
     };
-    expect(lastUserText(mock.requests[0]!.messages)).toBe("〔2026-11-09 周一〕\n早上好");
+    expect(lastUserText(mock.requests[0]!.messages)).toBe("〔2026-11-09 周一 10:00〕\n早上好");
     const secondTurnUsers = mock.requests[1]!.messages.filter((m) => m.role === "user");
-    expect(lastUserText(secondTurnUsers as Message[])).toBe("〔2026-11-10 周二〕\n又一天"); // 各带各的日期
+    expect(lastUserText(secondTurnUsers as Message[])).toBe("〔2026-11-10 周二 10:00〕\n又一天"); // 各带各的日期时刻
   });
 });

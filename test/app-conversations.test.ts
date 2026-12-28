@@ -139,8 +139,8 @@ describe("ConversationStore（批次1 回归）", () => {
     const anchored = lastUser.content.find(
       (b) => b.type === "text" && (b as { text: string }).text.endsWith("今天练完了"),
     ) as { text: string };
-    // NOW = 2026-09-03 12:00 UTC + 480 → 当地 2026-09-03 20:00 周四；锚行前缀注入，原文随后
-    expect(anchored.text).toBe("〔2026-09-03 周四〕\n今天练完了");
+    // NOW = 2026-09-03 12:00 UTC + 480 → 当地 2026-09-03 20:00 周四；唯一时间锚前缀注入，原文随后
+    expect(anchored.text).toBe("〔2026-09-03 周四 20:00〕\n今天练完了");
   });
 
   it("会话级模型绑定：switchModel 后下一回合用新模型（弃池重装配）；置空跟随全局", async () => {    const db = testDb();
@@ -395,8 +395,8 @@ describe("ConversationStore（多模态图片输入）", () => {
     expect(wire.content[0]!.text).toContain("〔系统上下文〕"); // 回合上下文注入块在最前（2026-10-14）
     expect(wire.content[1]).toEqual({
       type: "text",
-      // 历史日期锚（2026-11-09）：正文带当日锚行前缀（回退时区本机相关，用通配断言）
-      text: expect.stringMatching(/〔\d{4}-\d{2}-\d{2} 周.〕\n这是什么$/),
+      // 唯一时间锚（2026-11-09；2026-12-28 补全时分）：正文带日期时刻锚行前缀（回退时区本机相关，用通配断言）
+      text: expect.stringMatching(/〔\d{4}-\d{2}-\d{2} 周. \d{2}:\d{2}〕\n这是什么$/),
     });
     expect(wire.content.slice(2)).toEqual([
       { type: "image", mediaType: "image/webp", data: "QUJD" },
@@ -741,7 +741,7 @@ describe("ConversationStore（打断与归属加固，2026-09-27）", () => {
 });
 
 describe("档案时区装配（2026-09-29 SDD 用户档案时区）", () => {
-  it("tzOffsetMinutes 按会话 uid 读 → persona 日期行按档案钟面（东八区）算", async () => {
+  it("tzOffsetMinutes 按会话 uid 读 → 投影层唯一时间锚按档案钟面（东八区）算，回合上下文不重复报时", async () => {
     const db = testDb();
     const mock = createMockLlmAdapter([{ kind: "fn", fn: async () => ({ message: { role: "assistant", content: [{ type: "text", text: "ok" }] } }) }]);
     const deps = makeDeps(db, mock.adapter as LlmAdapter);
@@ -759,16 +759,19 @@ describe("档案时区装配（2026-09-29 SDD 用户档案时区）", () => {
     const expectDate = `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}-${String(shifted.getUTCDate()).padStart(2, "0")}`;
     const shiftedDay = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][shifted.getUTCDay()]!;
     const shiftedClock = `${String(shifted.getUTCHours()).padStart(2, "0")}:${String(shifted.getUTCMinutes()).padStart(2, "0")}`;
-    // 2026-10-14 前缀缓存稳定化：钟面行随回合上下文注入触发消息（wire），system 不含
+    // 2026-12-28 唯一时间锚：时间由投影层唯一注入正文上方，system 与〔系统上下文〕不再重复拼接「今天是」
     expect(mock.requests[0]!.system).not.toContain("今天是");
     const userWire = mock.requests[0]!.messages.find((m) => m.role === "user")!;
-    expect(JSON.stringify(userWire)).toContain(`今天是 ${expectDate} ${shiftedDay}，用户当地时间 ${shiftedClock}`);
+    expect(JSON.stringify(userWire)).toContain(`〔${expectDate} ${shiftedDay} ${shiftedClock}〕`);
+    expect(JSON.stringify(userWire)).not.toContain("今天是");
+    expect(JSON.stringify(userWire)).not.toContain("用户当地时间");
     // AC1：system 跨回合字节级稳定（systemFingerprint 由 harness 记，此处以两次请求的 system 全等为准）
     await store.send(UID, entry.id, "第二条");
     await (await store.agent(UID, entry.id)).whenIdle();
     expect(mock.requests[1]!.system).toBe(mock.requests[0]!.system);
     const secondWire = mock.requests[1]!.messages.filter((m) => m.role === "user").at(-1)!;
-    expect(JSON.stringify(secondWire)).toContain(`今天是 ${expectDate} ${shiftedDay}`); // 新回合注入仍在（NOW 固定同分钟）
+    expect(JSON.stringify(secondWire)).toContain(`〔${expectDate} ${shiftedDay} ${shiftedClock}〕`); // 新回合时间锚仍在（NOW 固定同分钟）
+    expect(JSON.stringify(secondWire)).not.toContain("今天是");
     // 2026-12-25 Phase 3：停止剥离历史轻量 context，保护 Turn N-1 前缀 KV Cache 命中
     expect(JSON.stringify(mock.requests[1]!.messages).match(/〔系统上下文〕/g)).toHaveLength(2);
   });
@@ -830,7 +833,7 @@ describe("回合上下文注入（2026-10-14 前缀缓存稳定化）", () => {
 });
 
 describe("任务触发上下文（2026-10-14）", () => {
-  it("taskFeedContext：与 send 同口径（钟面 + 模型身份行 + 技能目录 + 记忆召回），供 main.ts 直投 followup 携带", async () => {
+  it("taskFeedContext：与 send 同口径（模型身份行 + 技能目录 + 记忆召回 + 今日账本快照），不含冗余钟面", async () => {
     const db = testDb();
     const deps = makeDeps(db, undefined as unknown as LlmAdapter);
     deps.memory.insertItem(UID, { kind: "profile", content: "软件工程师，重复利", origin: "manual", importance: 4 });
@@ -846,11 +849,13 @@ describe("任务触发上下文（2026-10-14）", () => {
     const entry = await store.create(UID);
     await store.switchAgent(UID, entry.id, coach.id);
     const context = await store.taskFeedContext(UID, entry.id, "【定时任务触发】睡前提醒");
-    expect(context).toContain("今天是 2026-09-03 周四，用户当地时间 20:00。"); // NOW=UTC 9-3 12:00 + 480min
+    expect(context).not.toContain("今天是");
+    expect(context).not.toContain("用户当地时间");
     expect(context).toContain("当前底座：mock-1"); // 模型身份随任务回合注入（2026-10-19 模型身份可见性）
     expect(context).toContain("已安装技能"); // 技能目录与 send 同口径（2026-11-18 目录入注入块）
     expect(context).toContain("睡前复盘");
     expect(context).toContain("软件工程师，重复利"); // 常驻记忆随任务回合注入
+    expect(context).toContain("〔今日账本快照 2026-09-03〕"); // 预折叠今日账本快照（2026-12-25 Phase 1）
   });
 });
 

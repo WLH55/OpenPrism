@@ -6,7 +6,7 @@
 
 1. **日志是唯一真相，模型可见面是日志的纯函数投影**。任何时刻把 `conversation_events` 表的全部事件喂给 `deriveMessages`，都能重建当时发给模型的消息列表。修改历史（切换伙伴/模型、热更新人设）不需要改日志，只需换装配参数重投影。
 2. **model-visible means logged**。发给模型的每一个字节都能从日志推导（`test/invariants.test.ts` 守护）。新增模型可见内容的唯一途径：新增日志事件，或在投影里做确定性推导。
-3. **易变内容不进 system**。system 只装跨回合字节稳定的块，为厂商前缀缓存（KV cache）保命；钟面、模型身份行、记忆召回这些每回合都变的内容走「回合上下文」，随 `user/message` 事件的 `context` 字段落日志；2026-12-25 Phase 3 起每回合 `event.context` 保持不可变（不再剥离上一回合注入），以保厂商 KV cache 前缀严格稳定。
+3. **易变内容不进 system**。system 只装跨回合字节稳定的块，为厂商前缀缓存（KV cache）保命；模型身份行、技能目录、记忆召回这些每回合可变的内容走「回合上下文」，随 `user/message` 事件的 `context` 字段落日志；2026-12-25 Phase 3 起每回合 `event.context` 保持不可变（不再剥离上一回合注入），以保厂商 KV cache 前缀严格稳定；2026-12-28 起消息日期与时刻收敛为投影层唯一时间锚 `〔YYYY-MM-DD 周X HH:MM〕`，不再在回合上下文重复注入钟面。
 
 ## 1. 九事件词表：为什么是这九个
 
@@ -17,7 +17,7 @@
 | 事件 | 载荷 | 为什么存在 |
 |---|---|---|
 | `turn/start` / `turn/end` | 回合编号；结束原因（completed / max-tokens / aborted / error / budget-exhausted） | 回合边界。`turn/end` 的 reason 让「为什么这轮停了」可追溯；`turn/start` 的 seq 兼作图片回合窗口的切割点 |
-| `user/message` | channel（followup 正常发送 / steer 运行中插话 / inject 系统注入）+ 消息体 + 可选 `context` | 用户输入的原文。channel 落日志使插话语义可重建；`context` 存回合注入原文（钟面/技能目录/记忆），满足原则 2 |
+| `user/message` | channel（followup 正常发送 / steer 运行中插话 / inject 系统注入）+ 消息体 + 可选 `context` | 用户输入的原文。channel 落日志使插话语义可重建；`context` 存回合注入原文（模型身份行/技能目录/记忆），满足原则 2 |
 | `assistant/message` | 消息体（文本 / tool_call 块 / 思维链）+ 可选 usage | 模型输出原文。思维链存日志供前端显示，发给厂商时剥离（见 §3.4） |
 | `tool/result` | callId + isError + 回执内容块 + 可选 code | 工具执行结果。回执文本是模型实际看到的形态（render 后的内容） |
 
@@ -71,14 +71,13 @@ LlmRequest = {
 
 ```text
 〔系统上下文〕
-今天是 2026-11-12 周四，用户当地时间 21:00。      ← 钟面（用户档案时区）
 当前底座：deepseek · deepseek-chat               ← 模型身份行（被问「你是什么模型」时如实回答）
 已安装技能（…调用 load_skill 按名载入…）：        ← 技能目录（伙伴绑定了技能才有；2026-11-18 从 system 移入，
-- 技能名：描述（何时用：…）                          与钟面同属易变内容，注入块每回合重建、目录挤入零缓存代价）
+- 技能名：描述（何时用：…）                          注入块每回合重建、目录挤入零缓存代价）
 <user_memory>…常驻记忆 + 情境召回…</user_memory>  ← 记忆块（词法与向量 RRF 融合，预算 900+600 字）
 ```
 
-它随 `user/message` 事件的 `context` 字段落日志；2026-12-25 Phase 3 起投影保留每条未遮蔽 `user/message` 自身的 `event.context`（不可变前缀缓存），不再剥离历史回合的注入块。技能目录只放一行摘要（名字 + 描述 + 何时用），技能全文由模型按需调 `load_skill` 现拉。
+它随 `user/message` 事件的 `context` 字段落日志；2026-12-25 Phase 3 起投影保留每条未遮蔽 `user/message` 自身的 `event.context`（不可变前缀缓存），不再剥离历史回合的注入块。日期与时刻统一由投影层在每条用户消息正文前注入唯一时间锚 `〔YYYY-MM-DD 周X HH:MM〕`（见 §3），不在此重复拼接。技能目录只放一行摘要（名字 + 描述 + 何时用），技能全文由模型按需调 `load_skill` 现拉。
 
 记忆块（2026-12-25 Phase 2 升级为三态模型 `slot` / `state`+14d TTL / `fact` 多条共存 + FTS5 BM25 校准融合 + Sticky Query）：画像、偏好、兴趣常驻（溢出条目自动降级回情境候选池）；进行中状态单独成节；相关记忆按本回合用户消息召回。偏好与状态的显式管理走 `save_preference` / `manage_memory`，后台提取仅读取真实用户对话（切断账本/任务与助手回声）。
 
@@ -88,14 +87,14 @@ LlmRequest = {
 
 | 事件 | 处理 |
 |---|---|
-| `user/message` | 原文进可见面；传了时区则正文头部注入日期锚 `〔2026-11-16 周一〕`（背景：投影剥掉全部时间戳曾致模型凭旧历史误判「今天已打卡」，2026-11-09 事故） |
+| `user/message` | 原文进可见面；传了时区则正文头部注入唯一时间锚 `〔2026-11-16 周一 21:00〕`（2026-11-09 解决历史无时间戳致误打卡，2026-12-28 补全当地时分并移除回合上下文冗余钟面，覆盖 `followup`/`steer`/`inject`） |
 | `assistant/message` | 原文进可见面；**悬空 tool_call**（进程崩溃留下的无结果调用）紧随其后补一条合成 isError 结果 `code: "INTERRUPTED"`——日志 append-only 无法回插，投影层确定性推导保 wire 协议合法 |
 | `tool/result` | 套用裁剪规则（§4）后进可见面 |
 | `compaction/summary` | 遮蔽区间（shadowed）内已累积的条目整体丢弃，checkpoint 消息（摘要 + 回读标注）插到区间起点位置 |
 | `turn/start` | 记 seq，作图片回合窗口的切割点 |
 | `tool/call`、`llm/retry`、`request/header` | 跳过（协议与执行记录，模型不可见） |
 
-投影后另有三道收尾：图片回合窗口（§4.2）、回合上下文并入最后一条带 context 的用户消息、发给厂商时思维链剥离（assistant 只发正文与 tool_calls）。
+投影后另有三道收尾：图片回合窗口（§4.2）、历史超大文本附件头尾裁剪（§4.1）、发给厂商时思维链剥离（非同 Turn 工具循环的 assistant 只发正文与 tool_calls）；每条未遮蔽 `user/message` 自身的 `event.context` 在扫描时原地不可变保留。
 
 ## 4. 裁剪（阶段一）：零成本，恒定生效
 

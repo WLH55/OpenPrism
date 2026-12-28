@@ -41,8 +41,8 @@ export interface AgentConfig {
   compaction?: Partial<CompactionConfig>;
   /** 请求拦截点：可改路由（无头场景换便宜模型不动循环） */
   onRequest?: (request: LlmRequest) => LlmRequest;
-  /** 历史日期锚时区（2026-11-09 时效可见性）：每回合现读的 UTC 偏移分钟数；传了则投影给每条用户消息
-   * 正文前注入 〔YYYY-MM-DD 周X〕 行（事件 ts 的投影确定性推导，铁律 2 投影路径）；不传 = 不注入 */
+  /** 唯一消息时间锚时区（2026-11-09 时效可见性；2026-12-28 补全当地时分）：每回合现读的 UTC 偏移分钟数；
+   * 传了则投影给每条用户消息正文前注入 〔YYYY-MM-DD 周X HH:MM〕 行（事件 ts 的投影确定性推导，铁律 2 投影路径）；不传 = 不注入 */
   dateAnchorTz?: () => number;
   /** 仅投影最近 N 个回合（2026-12-25 Phase 1：定时任务轻量工作面；日志原文永不删除，铁律 2） */
   maxRecentTurns?: number;
@@ -53,7 +53,7 @@ export interface AgentConfig {
 export interface Agent {
   readonly status: "idle" | "running";
   readonly sessionLog: SessionLog;
-  /** 唤醒并开新 Turn；text 走纯文本，块序列走多模态输入（图片/附件）；context = 回合级注入（钟面/记忆），随 user/message 落日志 */
+  /** 唤醒并开新 Turn；text 走纯文本，块序列走多模态输入（图片/附件）；context = 回合级注入（模型身份/技能目录/记忆），随 user/message 落日志 */
   followup(input: UserContent, context?: string): void;
   steer(text: string): void;
   inject(text: string): void;

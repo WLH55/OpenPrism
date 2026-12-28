@@ -28,8 +28,9 @@ export interface UserMessageEvent {
   type: "user/message";
   channel: InputChannel;
   message: UserMessage;
-  /** 回合级注入上下文（钟面/记忆召回，2026-10-14 前缀缓存稳定化）：随事件落日志满足铁律 2；
-   *  投影只并入最后一条带 context 的用户消息（历史注入剥离），故 wire 中至多一个注入块 */
+  /** 回合级注入上下文（模型身份行/技能目录/记忆召回，2026-10-14 前缀缓存稳定化）：随事件落日志满足铁律 2；
+   *  2026-12-25 起投影原地不可变保留每条未遮蔽 user/message 自身的 context 以保前缀 KV cache；
+   *  消息时间已收敛至投影层唯一时间锚（project.ts anchorUserMessageDate），不再经此字段重复注入。 */
   context?: string;
 }
 

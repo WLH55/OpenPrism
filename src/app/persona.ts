@@ -1,29 +1,20 @@
 // 人设与 system prompt 合成（批次 2：D4 三段配置——人设卡 + 纪律）。
 // 人设 = 纯自由 markdown（名字等固定身份只在表单字段，不从文本结构推导，2026-09-28 起）。
 // 2026-10-14 前缀缓存稳定化：system 只留稳定块（跨回合字节不变，保厂商前缀缓存命中深历史）；
-// 钟面与记忆召回块改为回合级上下文，随 user/message 事件的 context 字段注入（见 conversations.ts turnContextFor）。
+// 易变回合元数据（模型身份行/技能目录/记忆召回）随 user/message 事件的 context 字段注入（见 conversations.ts turnContextFor），
+// 消息日期与时刻由投影层唯一时间锚确定性推导（project.ts anchorUserMessageDate）。
 //
 // 稳定性分组（2026-11-13 分节契约）：
 // - deployment-stable（发版才变）：DEFAULT_IDENTITY、守则各段（*_RULES）、TASK_FEED_RULES、语言指令模板。
 // - user-data（实践中跨回合稳定，每步重读、热编辑下一步生效并破一次缓存）：persona 正文、identity 字段。
-// - 易变内容（钟面/模型身份行/技能目录/记忆召回）禁止进 system——回合上下文注入，守护测试断言（test/app-prompt-contract.test.ts）。
+// - 易变内容（钟面/模型身份行/技能目录/记忆召回）禁止进 system——守护测试断言（test/app-prompt-contract.test.ts）。
 //
 // 守则段级条件注入（2026-11-13）：段表 RULE_SEGMENTS 认「域」，域标注挂工具注册处（AppTool.domain，
 // 见 tools.ts）——段与工具的关联只有一处真相；该域工具不在装配面（白名单关域/装配缺配）时整段不注入。
 
 import type { ToolDomain } from "./tools";
 
-const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-
 const DEFAULT_IDENTITY = "你是 OpenPrism 的生活记录助理，陪用户记录生活、管理计划、看见自己的进步。";
-
-/** 钟面行（回合上下文用）：日期 + 星期 + 用户当地时刻，按档案时区口径 */
-export function dateLine(now: number, tzOffsetMinutes: number): string {
-  const shifted = new Date(now + tzOffsetMinutes * 60000);
-  const date = `${shifted.getUTCFullYear()}-${String(shifted.getUTCMonth() + 1).padStart(2, "0")}-${String(shifted.getUTCDate()).padStart(2, "0")}`;
-  const clock = `${String(shifted.getUTCHours()).padStart(2, "0")}:${String(shifted.getUTCMinutes()).padStart(2, "0")}`;
-  return `今天是 ${date} ${WEEKDAYS[shifted.getUTCDay()]}，用户当地时间 ${clock}。`;
-}
 
 // ── 守则段（deployment-stable；零工具名，2026-11-18：政策写守则、工具用法归工具 description，
 //    工具增删改名守则不漂移——test/app-prompt-contract.test.ts 快照逐条断言 + 输出与全部工具名零命中） ──
@@ -112,7 +103,8 @@ const languageDirective = (language?: string): string => {
 };
 
 /** 运行时合成 system prompt（全稳定块）：身份（伙伴）→ 灵魂/人设 → 任务规则 → 守则（按域条件注入）→ 语言指令。
- *  systemPrompt() 每步重取，人设热编辑下一步生效；钟面/技能目录/记忆召回不在此（回合上下文注入，见 conversations.ts turnContextFor）。 */
+ *  systemPrompt() 每步重取，人设热编辑下一步生效；模型身份行/技能目录/记忆召回走回合上下文（conversations.ts turnContextFor），
+ *  日期时刻走投影层唯一时间锚（project.ts anchorUserMessageDate）。 */
 export function composeAssistantPrompt(input: ComposePromptInput): string {
   const identity = input.identity;
   const identityBlock =
